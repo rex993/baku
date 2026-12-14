@@ -665,6 +665,78 @@ impl Delta {
     }
 }
 
+/// Whether a `session.save` leaves the acknowledged base the scene a render reads.
+///
+/// A save runs Blender's `wm_file_write` steps before writing (shim `ba_file_save`, ba_shim.cc
+/// 1938-1949; wm_files.cc:2241-2298; lines are Blender 5.3 02f0899d), and each can change the
+/// live scene:
+/// - `pre_save_assets`: asset metadata only (`AssetMetaData` id-properties: action.cc:727-734,
+///   object.cc:1252-1261, brush.cc:543-584, node.cc:2462-2493). Not a render input.
+/// - `BKE_lib_override_library_main_operations_create` (wm_files.cc:2241): `BKE_pose_ensure` on
+///   every armature object (lib_override.cc:5092-5097) rebuilds a pose flagged `POSE_RECALC`
+///   (armature.cc:3064), a flag RNA does not expose, so any armature fences; then it creates,
+///   restores (lib_override.cc:5184-5187) and cleans up (:5196) the operations of library
+///   overrides, whose reference is always a linked ID (DNA_ID.h:342), so any library fences.
+///   Its view-layer resync (lib_override.cc:5101) is the one below.
+/// - autopack (wm_files.cc:2295) packs external files into the scene: fences.
+/// - `ED_editors_flush_edits` (wm_files.cc:2298) writes Edit Mode and sculpt buffers into the
+///   object data: any object outside Object and Pose mode fences.
+/// - `BKE_main_view_layers_synced_ensure` (writefile.cc:1818) runs in every write, including
+///   the exact copy that stages a base. Every edit that can unsync a view layer is outside the
+///   patchable fields (`Mirror::track`) and fences, so while a base is live it has nothing to do.
+/// - path remapping (writefile.cc:2036-2112): restored for a copy (:2130-2132), a no-op for a
+///   save over the session's own file. Any other save moves the base relative paths resolve
+///   against (a first save makes every path relative), so it fences.
+///
+/// Keep the base only when none of these can change what a render reads.
+pub fn save_keeps_base(eng: &BlenderEngine, params: &Value) -> bool {
+    let copy = params.get("copy").and_then(Value::as_bool) == Some(true);
+    let path = params.get("path").and_then(Value::as_str).unwrap_or("");
+    if !copy && !same_file(&eng.file_path(), path) {
+        return false;
+    }
+    !may_autopack(eng) && with_scope(|| Ok(save_side_effects())).ok().flatten() == Some(false)
+}
+
+/// A normal save can pack files into the live scene, including on a Save Copy.
+pub(crate) fn may_autopack(eng: &BlenderEngine) -> bool {
+    eng.rna_get_json("data.use_autopack")
+        .ok()
+        .and_then(|raw| serde_json::from_str::<bool>(&raw).ok())
+        != Some(false)
+}
+
+/// The same saved file: a non-empty name in the same existing directory.
+fn same_file(old: &str, new: &str) -> bool {
+    let (old, new) = (std::path::Path::new(old), std::path::Path::new(new));
+    let dir = |p: &std::path::Path| p.parent().and_then(|d| std::fs::canonicalize(d).ok());
+    old.file_name().is_some() && old.file_name() == new.file_name() && {
+        let at = dir(old);
+        at.is_some() && at == dir(new)
+    }
+}
+
+/// Whether a save may change the live scene (see [`save_keeps_base`]): a linked library (the
+/// only way to a library override), an armature object (its pose may be rebuilt) or an object
+/// outside Object and Pose mode (its buffers are flushed). None when the data cannot be read.
+fn save_side_effects() -> Option<bool> {
+    if rna::coll_len(collection("libraries")?).ok()? > 0 {
+        return Some(true);
+    }
+    let objects = rna::coll_items(collection("objects")?, |items| items.to_vec()).ok()?;
+    for object in objects {
+        // A value's text lives in a shared buffer: test each before the next read.
+        let mode = rna::get(object, prop(object, "mode")?).ok()?;
+        if !matches!(mode.text().as_ref(), "OBJECT" | "POSE") {
+            return Some(true);
+        }
+        let kind = rna::get(object, prop(object, "type")?).ok()?;
+        if kind.text() == "ARMATURE" {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
 /// A constant-size guard over settings temporarily owned by render
 /// handlers. In particular the shot digest intentionally omits the active
 /// frame, subframe and camera. Do not save/digest a .blend on the hot path.

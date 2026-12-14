@@ -1331,7 +1331,6 @@ mod tests {
         assert!(!peer_closed(&next), "a waiting frame is not a hangup");
         // Data before end of file is still a frame, not a closed client.
         drop(pipelined);
-        thread::sleep(Duration::from_millis(50));
         assert!(!peer_closed(&next), "buffered data is not a hangup");
     }
 

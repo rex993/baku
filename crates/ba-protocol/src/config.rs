@@ -141,6 +141,12 @@ pub const DEFAULT_SCRIPT_MAX_SOURCE_BYTES: u64 = 64 << 20;
 /// Hard ceiling for config script_max_source_bytes.
 pub const SCRIPT_MAX_SOURCE_BYTES_CEILING: u64 = 1 << 30;
 
+/// Default cap on the bytes a session keeps to roll back the files it writes (config
+/// file_rollback_max_bytes), 4 GiB.
+pub const DEFAULT_FILE_ROLLBACK_MAX_BYTES: u64 = 4 << 30;
+/// Hard ceiling for config file_rollback_max_bytes (1 TiB).
+pub const FILE_ROLLBACK_MAX_BYTES_CEILING: u64 = 1 << 40;
+
 /// Default bound for the shared shader cache (4 GiB).
 pub const DEFAULT_SHADER_CACHE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 /// Hard ceiling for config shader_cache_size (64 GiB).
@@ -171,8 +177,8 @@ pub struct BaConfig {
     pub idle_shutdown_secs: u64,
     /// Daemon log filter (error, warn, info, debug, trace).
     pub log_level: String,
-    /// Bound in bytes for everything in the shader cache: NVIDIA's driver gets half, Blender's
-    /// least recently used SPIR-V entries are dropped to fit the rest (0 = no shader cache).
+    /// Startup budget in bytes: half GL/Vulkan, one eighth each OptiX and CUDA,
+    /// the rest Blender SPIR-V. Zero bypasses persistent caching.
     pub shader_cache_size: u64,
     /// Machine-wide GPU slots: at most this many processes using the same slot prefix render on
     /// the GPU at once; the others queue (0 = no admission).
@@ -195,6 +201,9 @@ pub struct BaConfig {
     /// Read-only directories script.run imports module files from (script.run module_paths
     /// overrides them per call).
     pub script_module_paths: Vec<PathBuf>,
+    /// Cap in bytes on the previous contents a session keeps of the files it writes, to restore
+    /// them on a failed atomic script.run or a snapshot.restore.
+    pub file_rollback_max_bytes: u64,
     /// The task system (`ba task`, `put`, `wait`, `status`; MCP task, put, wait, status): when
     /// false none of it is registered and daemons record no job events.
     pub tasks: bool,
@@ -228,6 +237,7 @@ impl Default for BaConfig {
             gpu_priority: std::collections::BTreeMap::new(),
             script_max_source_bytes: DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             script_module_paths: Vec::new(),
+            file_rollback_max_bytes: DEFAULT_FILE_ROLLBACK_MAX_BYTES,
             tasks: true,
             max_gpu_sessions: DEFAULT_MAX_GPU_SESSIONS,
             max_parked_bytes: DEFAULT_MAX_PARKED_BYTES,

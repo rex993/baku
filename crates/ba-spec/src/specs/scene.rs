@@ -37,6 +37,11 @@ fn object_summary() -> Value {
             "scale": vec3(),
             "parent": {"type": ["string", "null"]},
             "hide_render": {"type": "boolean"},
+            "hide_viewport": {"type": "boolean"},
+            "modifiers_count": {"type": "integer", "description": "In place of a long modifier list on a compact row."},
+            "constraints_count": {"type": "integer", "description": "In place of a long constraint list on a compact row."},
+            "custom_props_count": {"type": "integer", "description": "In place of bulky custom properties on a compact row."},
+            "materials_omitted": {"type": "integer", "description": "Material slots after the listed prefix on a compact row."},
             "modifiers": {
                 "type": "array",
                 "items": {
@@ -67,7 +72,7 @@ fn object_summary() -> Value {
             },
             "world_bbox": {
                 "anyOf": [world_bbox(), {"type": "null"}],
-                "description": "Present only when include_bounds=true; null otherwise."
+                "description": "Present when include_bounds=true and the object has evaluated bounds."
             },
             "data": {
                 "type": "object",
@@ -367,6 +372,9 @@ fn object_data_properties() -> Value {
 fn object_data_summary() -> Value {
     let mut properties = object_data_properties();
     properties["name"] = json!({"type": "string", "description": "The object's name."});
+    properties["location"] = vec3();
+    properties["rotation_euler"] = vec3();
+    properties["parent"] = json!({"type": "string"});
     properties["matrix_world"] = matrix_world();
     json!({"type": "object", "properties": properties, "required": ["name", "type"]})
 }
@@ -466,7 +474,7 @@ fn inspect_result_schema() -> Value {
             "world": world_summary(),
             "materials": {
                 "type": "array",
-                "description": "Every material in the file: in the overview with the number of object material slots using it (0 for an unused one), in a row result as plain names.",
+                "description": "Material names with slot counts in the overview (0 for unused); plain names with detail on a row selection.",
                 "items": {"anyOf": [material_use(), {"type": "string"}]}
             },
             "objects": {
@@ -475,8 +483,8 @@ fn inspect_result_schema() -> Value {
                 "items": object_summary()
             },
             "objects_total": {"type": "integer", "description": "Object count in the scene before filters."},
-            "objects_omitted": {"type": "integer", "description": "Row results without a limit: rows past the first 100 that were left out."},
-            "materials_omitted": {"type": "integer", "description": "Overview only: materials past the first 48; detail: true lists them all."},
+            "objects_omitted": {"type": "integer", "description": "Selected rows left out of the compact response, after applying filters and limit."},
+            "materials_omitted": {"type": "integer", "description": "Materials left out of the compact overview."},
             "more": crate::more_schema()
         },
         "required": ["scene_name", "frame_current", "frame_start", "frame_end", "fps", "engine", "resolution", "samples"]
@@ -512,8 +520,7 @@ fn overview_structure() -> Value {
             "items": parent_entry()
         },
         "objects_unlinked": {"type": "array", "description": "Objects in the file that no collection of this scene links.", "items": {"type": "string"}},
-        "names_omitted": {"type": "integer", "description": "Object names left out of the collection tree because one type group in a collection was larger than the listing cap; scene.inspect with type_filter lists them."},
-        "parents_omitted": {"type": "integer", "description": "Overview only: parent entries past the first 48; detail: true lists them all."},
+        "names_omitted": {"type": "integer", "description": "Object names left out across all collections, counting each membership. Use type_filter or name_prefix to narrow."},
         "libraries": {"type": "array", "description": "The .blend files this file links datablocks from.", "items": {"type": "string"}}
     })
 }
@@ -529,10 +536,9 @@ fn overview_contents() -> Value {
         },
         "actions": {
             "type": "array",
-            "description": "Every action in the file with the frame range it covers and what it is assigned to (an object, its data, or the scene). An action with no users is still listed; the overview keeps the first 48 (actions_omitted counts the rest).",
+            "description": "Actions with their frame ranges and users (an object, its data, or the scene), including unused actions.",
             "items": action_summary()
         },
-        "actions_omitted": {"type": "integer", "description": "Overview only: actions past the first 48; detail: true lists them all."},
         "cameras": {"type": "array", "items": object_data_summary()},
         "lights": {"type": "array", "items": object_data_summary()},
         "view_settings": {
@@ -547,10 +553,9 @@ fn overview_contents() -> Value {
         },
         "custom_props": {
             "type": "array",
-            "description": "The scene's control surface: every object carrying custom properties, with each property's value and UI range (what a script writes on D and C). An empty whose only property is its anchor is listed under anchors only. The overview keeps the first 48 (custom_props_omitted counts the rest).",
+            "description": "Objects with custom properties, their values and UI ranges. An empty whose only property is its anchor is listed under anchors only.",
             "items": control_object()
         },
-        "custom_props_omitted": {"type": "integer", "description": "Overview only: control objects past the first 48; detail: true lists them all."},
         "anchors": {
             "type": "array",
             "description": "The empties carrying an \"anchor\" custom property: the rig's named points, each with the property's value and its type.",
@@ -566,10 +571,9 @@ fn overview_contents() -> Value {
         },
         "markers": {
             "type": "array",
-            "description": "Timeline markers with their frames and bound cameras; the overview keeps the first 48 (markers_omitted counts the rest).",
+            "description": "Timeline markers with their frames and bound cameras.",
             "items": marker_row()
         },
-        "markers_omitted": {"type": "integer", "description": "Overview only: markers past the first 48; detail: true lists them all."},
         "shots": {
             "type": "array",
             "description": "The shots the camera-bound markers define over the scene frame range.",
@@ -594,7 +598,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "name_prefix": {"type": "string", "description": "Only include objects whose name starts with this prefix."},
             "limit": {"type": "integer", "minimum": 0, "description": "Maximum objects returned after type_filter and name_prefix; 0 returns none."},
             "include_bounds": {"type": "boolean", "default": false, "description": "Evaluate the depsgraph and include each object's world_bbox."},
-            "detail": crate::detail_param("the per-object rows of a whole-scene call, and for a call that selects objects the materials list, an unset camera or world, unset and default row fields (parent, visibility, empty modifier, constraint, material and custom property lists, a zero location and rotation, unit scale), and rows past 100 without a limit (objects_omitted counts them).")
+            "detail": crate::detail_param("per-object rows from the overview. Selected rows omit the file material list, unset fields and default transforms. Large replies may summarize long lists and properties or omit entries (*_omitted). Detail keeps your filters and limit.")
         },
         "additionalProperties": false
     });
@@ -603,6 +607,12 @@ pub fn specs() -> Vec<CommandSpec> {
     for sections in [overview_structure(), overview_contents()] {
         for (key, schema) in sections.as_object().expect("sections object") {
             inspect_result["properties"][key] = schema.clone();
+            if schema["type"] == "array" {
+                inspect_result["properties"][format!("{key}_omitted")] = json!({
+                    "type": "integer",
+                    "description": format!("Number of {key} entries omitted from the compact overview.")
+                });
+            }
         }
     }
 
@@ -610,8 +620,8 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "scene.inspect".into(),
             category: "scene".into(),
-            summary: "Returns what the scene holds: collections, object counts, rigs, actions, cameras, lights, world, markers and shots, materials, render settings. → scene.object_inspect: one object.".into(),
-            description: "A whole-scene call groups the scene instead of listing a row per object: counts per type and modifier use, the collection tree with each collection's own object names by type, the parent forest (bone-parented children under their bone), armatures with their bones and their control bones' custom properties and ranges, every action with its frame range and users, cameras with their optics, lights with their colour and size, the world and the view transform, the objects carrying custom properties, the empties marked as anchors, materials with the slots using them, markers and the shots they bind, output settings and linked libraries. A class the scene has nothing of is left out.\nSelecting objects (type_filter, name_prefix, limit, include_bounds) returns one summary row per object instead; detail returns the groups and every field of every row.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
+            summary: "Start with {} for names, counts, cameras, lights, materials and render settings. Filter for rows; detail:true can be large. → scene.object_inspect: one name.".into(),
+            description: "The overview groups objects by collection and type, with parenting, rigs and controls, actions, anchors, cameras and lights (local location and Euler radians, camera matrix_world when moved), world and view, material use, shots, output and libraries. Use object names as handles. Compact sections share a text budget: up to 48 entries per section and 24 names per type per collection; *_omitted counts the rest.\nSelecting objects (type_filter, name_prefix, limit, include_bounds) returns rows instead, up to 100 unless a limit is given and subject to the same text budget. Narrow before requesting detail:true for all selected fields and rows. Without a selection detail returns all groups and rows.\nscene.validate for health problems; snapshot.diff for changes against a baseline; session.info's file to tell whether the saved .blend changed under you.".into(),
             side_effects: "".into(),
             cost_hint: "Cheap; include_bounds adds a depsgraph evaluation.".into(),
             params_schema: inspect_schema,

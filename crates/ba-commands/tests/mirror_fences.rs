@@ -303,6 +303,10 @@ impl RenderExecutor for Stub {
     }
 
     fn tick(&mut self) {}
+
+    fn identity(&self) -> Option<serde_json::Value> {
+        None
+    }
 }
 
 /// Clears the stub on drop, even when an assertion fails or the run panics: every test shares one

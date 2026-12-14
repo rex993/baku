@@ -21,7 +21,7 @@
 use crate::client::{
     CODE_CONNECTION_ERROR, CODE_DAEMON_ERROR, CODE_PROTOCOL_ERROR, CODE_TIMEOUT, ClientError,
 };
-use crate::image::take_images;
+use crate::image;
 use crate::tools::{DESCRIBE_TOOL, SESSION_TOOL};
 use ba_protocol::ErrorCode;
 use ba_spec::CommandSpec;
@@ -30,6 +30,19 @@ use serde_json::{Map, Value, json};
 /// Byte budget of the error message in an error's first text line (the JSON on
 /// the second line has all of it).
 const MAX_ERROR_LINE_MESSAGE: usize = 600;
+
+/// The largest JSON-RPC frame ba writes to stdout, newline included. MCP clients bound a stdio
+/// frame (OpenCode closes the connection past 16 MiB without a message boundary); 12 MiB keeps
+/// a quarter of that for clients that count differently, and still holds the text plus several
+/// full-size previews (a 512² comparison composite is about 1.5 MB of base64).
+pub const MAX_REPLY_BYTES: usize = 12 << 20;
+
+/// What a tool result's JSON-RPC envelope may add after [`format_tool_result`] measured it: the
+/// id and `jsonrpc`/`result` keys, the stateless `resultType` and a `daemon_stale:` line.
+const ENVELOPE_RESERVE: usize = 64 << 10;
+
+/// The MCP client's code for a reply over [`MAX_REPLY_BYTES`], sent instead of it.
+pub const CODE_REPLY_TOO_LARGE: &str = "REPLY_TOO_LARGE";
 
 /// A successful tool result: `structuredContent` is the daemon result itself.
 pub fn tool_result(spec: &CommandSpec, result: &Value) -> Value {
@@ -110,23 +123,96 @@ pub(crate) fn format_tool_result(
     // job.wait wraps the command's result. Attach that result's images
     // just as for a foreground render, never on each status poll.
     let waited = spec.name == "job.wait" && structured["state"] == "succeeded";
-    let images = if spec.returns_image || waited {
-        let (images, warnings) = take_images(if waited {
+    let paths = if spec.returns_image || waited {
+        image::preview_paths(if waited {
             &structured["result"]
         } else {
             &structured
-        });
-        for warning in warnings {
-            add_warning(&mut structured, warning);
-        }
-        images
+        })
     } else {
         Vec::new()
     };
-    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "null".to_string());
+    if paths.is_empty() {
+        return envelope(structured, Vec::new());
+    }
+    let budget = MAX_REPLY_BYTES - ENVELOPE_RESERVE;
+    let attached = image::attach(&paths, budget, reply_len(&structured));
+    for warning in attached.warnings {
+        add_warning(&mut structured, warning);
+    }
+    let (mut images, mut omitted) = (attached.images, attached.omitted);
+    // attach bounds the warnings' cost from above; measure the real reply and, should a preview
+    // have grown since its size was read, leave out the last attached ones until it fits.
+    let measured = structured;
+    loop {
+        let mut structured = measured.clone();
+        if !omitted.is_empty() {
+            add_warning(
+                &mut structured,
+                image::omitted_warning(&omitted, paths.len()),
+            );
+        }
+        let attached: usize = images
+            .iter()
+            .map(|(_, block)| image::serialized_len(block) + 1)
+            .sum();
+        if reply_len(&structured) + attached <= budget || images.is_empty() {
+            return envelope(structured, images.into_iter().map(|(_, b)| b).collect());
+        }
+        if let Some((path, _)) = images.pop() {
+            omitted.insert(0, path);
+        }
+    }
+}
+
+/// A successful tool result: the JSON as text, then the image blocks.
+fn envelope(structured: Value, images: Vec<Value>) -> Value {
+    let text = structured.to_string();
     let mut content = vec![json!({"type": "text", "text": text})];
     content.extend(images);
     json!({"content": content, "structuredContent": structured, "isError": false})
+}
+
+/// The serialized size of `structured`'s tool result before any image block.
+fn reply_len(structured: &Value) -> usize {
+    image::serialized_len(&envelope(structured.clone(), Vec::new()))
+}
+
+/// What is sent instead of a reply over [`MAX_REPLY_BYTES`]: a tool error result for a tool
+/// call, a JSON-RPC error for any other request, `None` for a notification (nothing is owed).
+/// The call itself ran: this reports only that its answer could not be delivered.
+pub fn oversized_reply(frame: &Value, bytes: usize) -> Option<Value> {
+    let id = frame.get("id")?.clone();
+    let limit = MAX_REPLY_BYTES >> 20;
+    let result = &frame["result"];
+    if result["content"].is_array() {
+        let error = ClientError::new(
+            CODE_REPLY_TOO_LARGE,
+            format!(
+                "The call completed, but its {bytes}-byte reply exceeds the {limit} MiB MCP reply \
+                 limit and was not sent. Its scene edits, saved files and session state stand."
+            ),
+        )
+        .with_hint(
+            "Return less per call: write large data to a file (script_run: fs.write) and return \
+             its path, or narrow the request (limit, name_prefix, detail). Check the scene \
+             before repeating a change.",
+        );
+        let mut replacement = tool_error_result(&error, None);
+        if let Some(kind) = result.get("resultType") {
+            replacement["resultType"] = kind.clone();
+        }
+        return Some(crate::jsonrpc::result_response(id, replacement));
+    }
+    Some(crate::jsonrpc::error_response(
+        id,
+        &crate::jsonrpc::ProtocolError::new(
+            crate::jsonrpc::INTERNAL_ERROR,
+            format!(
+                "The {bytes}-byte reply exceeds the {limit} MiB MCP reply limit and was not sent."
+            ),
+        ),
+    ))
 }
 
 /// Appends a note to the result's `warnings` list, which every image command's result has.
@@ -450,6 +536,11 @@ pub fn error_catalog() -> Value {
             "OUTCOME_UNKNOWN",
             "The request may have run but its result could not be confirmed.",
             "Check session_info or job_list. Do not repeat a mutation blindly.",
+        ),
+        (
+            CODE_REPLY_TOO_LARGE,
+            "MCP: the call ran, but its reply was over the MCP reply limit and was replaced by this error.",
+            "Return less per call: write large data to a file and return its path, or narrow the request. Check the scene before repeating a change.",
         ),
         (
             CODE_PROTOCOL_ERROR,

@@ -12,3 +12,6 @@ thiserror = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 uds_windows = "1.2.1"
 windows-sys = { version = "0.61", features = ["Win32_System_IO"] }
+
+[dev-dependencies]
+ba-test-support = { path = "../ba-test-support" }

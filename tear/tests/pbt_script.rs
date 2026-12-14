@@ -19,6 +19,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tear_pbt::prelude::*;
 
+/// The write hook of a test: no restore point, nothing to keep.
+#[allow(clippy::result_large_err)]
+fn untracked(_: &Path) -> Result<(), ba_protocol::CommandError> {
+    Ok(())
+}
+
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
 struct TempDir(PathBuf);
@@ -151,7 +157,7 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
         |_cx, (sub, stem, payload)| {
             // Valid write/read/exists/list inside root round-trips cleanly.
             let rel = format!("{sub}/{stem}.txt");
-            let written = fs_roots.write(&rel, &payload);
+            let written = fs_roots.write(&rel, &payload, &mut untracked);
             prop_assert!(written.is_ok(), "P-SCR-3: valid write failed: {written:?}");
             prop_assert!(fs_roots.exists(&rel).unwrap());
             prop_assert_eq!(fs_roots.read(&rel).unwrap(), payload);
@@ -159,7 +165,9 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
             // Module files are readable, never writable.
             prop_assert_eq!(fs_roots.read("lib.txt").unwrap(), "MODULE_RO");
             prop_assert!(
-                fs_roots.write("../mods/lib.txt", "overwrite").is_err(),
+                fs_roots
+                    .write("../mods/lib.txt", "overwrite", &mut untracked)
+                    .is_err(),
                 "P-SCR-3: wrote into module path"
             );
             prop_assert_eq!(fs::read_to_string(&mod_file).unwrap(), "MODULE_RO");
@@ -177,7 +185,7 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
                     "P-SCR-3: read escape succeeded for {bad:?}"
                 );
                 prop_assert!(
-                    fs_roots.write(bad, "pwn").is_err(),
+                    fs_roots.write(bad, "pwn", &mut untracked).is_err(),
                     "P-SCR-3: write escape succeeded for {bad:?}"
                 );
             }
@@ -190,12 +198,12 @@ fn p_scr_3_fs_confinement_blocks_all_escapes_and_module_writes() {
                         "P-SCR-3: symlink escape read succeeded for {sym:?}"
                     );
                     prop_assert!(
-                        fs_roots.write(sym, "pwn").is_err(),
+                        fs_roots.write(sym, "pwn", &mut untracked).is_err(),
                         "P-SCR-3: symlink escape write succeeded for {sym:?}"
                     );
                 }
                 // Writing to a dangling symlink must never create the outside target.
-                let _ = fs_roots.write("sym_dangling.txt", "safe");
+                let _ = fs_roots.write("sym_dangling.txt", "safe", &mut untracked);
                 prop_assert!(
                     !sibling.join("dangling.txt").exists(),
                     "P-SCR-3: dangling symlink write created outside file"

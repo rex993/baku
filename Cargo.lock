@@ -55,12 +55,14 @@ dependencies = [
 name = "ba-commands"
 version = "0.4.30"
 dependencies = [
+ "ba-commands",
  "ba-imaging",
  "ba-mcp",
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
  "base64",
+ "blake3",
  "blender-sys",
  "getrandom",
  "image",
@@ -106,6 +108,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "ba-test-support",
  "base64",
  "serde",
  "serde_json",
@@ -125,6 +128,7 @@ dependencies = [
 name = "ba-protocol"
 version = "0.4.30"
 dependencies = [
+ "ba-test-support",
  "serde",
  "serde_json",
  "thiserror",
@@ -147,6 +151,7 @@ name = "ba-supervisor"
 version = "0.4.30"
 dependencies = [
  "ba-protocol",
+ "ba-test-support",
  "blake3",
  "getrandom",
  "libc",

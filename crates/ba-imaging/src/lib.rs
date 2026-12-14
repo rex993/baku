@@ -30,8 +30,8 @@ pub use contact_sheet::{
 };
 pub use model_image::{
     MODEL_IMAGE_MAX_BASE64_BYTES, MODEL_IMAGE_MAX_EDGE, ModelImage, base64_len, is_transparent,
-    model_image_extension, model_image_file, model_image_rgb8, model_image_rgba8, model_image_size,
-    reaches_model_unchanged,
+    model_image_extension, model_image_file, model_image_rgb8, model_image_rgba8,
+    model_image_rgba8_capped, model_image_size, reaches_model_unchanged,
 };
 pub use stats::{
     ImageStats, TileLuma, compute_image_stats, compute_image_stats_from_pixels,

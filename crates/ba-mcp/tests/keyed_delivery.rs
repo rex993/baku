@@ -22,7 +22,8 @@ const WAIT: Duration = Duration::from_secs(15);
 struct Root(PathBuf);
 impl Root {
     fn new(tag: &str) -> Self {
-        let dir = transport::test_root().join(format!("ba-keyed-{tag}-{}", std::process::id()));
+        let dir =
+            ba_test_support::test_root().join(format!("ba-keyed-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self(dir)

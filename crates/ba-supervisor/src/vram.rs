@@ -16,7 +16,7 @@
 //! and, for the per-worker estimate, per-process usage.
 
 use std::collections::HashMap;
-use std::ffi::{c_int, c_uint, c_ulonglong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_ulonglong, c_void};
 use std::sync::OnceLock;
 
 /// Environment variable that turns VRAM readings off: `none` (tests of the unknown path).
@@ -86,6 +86,8 @@ struct Nvml {
     memory_info: unsafe extern "C" fn(Device, *mut Memory) -> Ret,
     graphics_processes: Option<ProcessQuery>,
     compute_processes: Option<ProcessQuery>,
+    driver_version: Option<unsafe extern "C" fn(*mut c_char, c_uint) -> Ret>,
+    cuda_driver_version: Option<unsafe extern "C" fn(*mut c_int) -> Ret>,
 }
 
 // SAFETY: NVML is thread-safe; the struct holds only function pointers into the loaded library,
@@ -146,6 +148,9 @@ fn load_nvml() -> Option<Nvml> {
             memory_info: symbol(lib, b"nvmlDeviceGetMemoryInfo\0")?,
             graphics_processes: symbol(lib, b"nvmlDeviceGetGraphicsRunningProcesses_v3\0"),
             compute_processes: symbol(lib, b"nvmlDeviceGetComputeRunningProcesses_v3\0"),
+            driver_version: symbol(lib, b"nvmlSystemGetDriverVersion\0"),
+            cuda_driver_version: symbol(lib, b"nvmlSystemGetCudaDriverVersion_v2\0")
+                .or_else(|| symbol(lib, b"nvmlSystemGetCudaDriverVersion\0")),
         })
     }
 }
@@ -250,6 +255,27 @@ pub fn process_vram_mib() -> Option<HashMap<u32, u64>> {
         }
     }
     Some(out)
+}
+
+/// The NVIDIA driver's version string and the CUDA driver API version it provides (for example
+/// 12090), as NVML reports them; None when NVML is unavailable. Either part is None when this
+/// NVML lacks the query or it fails.
+pub fn nvidia_driver() -> Option<(Option<String>, Option<i32>)> {
+    let nvml = nvml()?;
+    let driver = nvml.driver_version.and_then(|query| {
+        let mut buf = [0 as c_char; 96];
+        (unsafe { query(buf.as_mut_ptr(), buf.len() as c_uint) } == NVML_SUCCESS).then(|| {
+            // SAFETY: NVML writes a NUL-terminated string into the buffer on success.
+            unsafe { CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
+    let cuda = nvml.cuda_driver_version.and_then(|query| {
+        let mut version: c_int = 0;
+        (unsafe { query(&mut version) } == NVML_SUCCESS).then_some(version)
+    });
+    Some((driver, cuda))
 }
 
 /// How many of `wanted` new workers fit into `free_mib` when each needs

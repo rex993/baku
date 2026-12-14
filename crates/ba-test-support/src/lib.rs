@@ -3,6 +3,16 @@
 
 use std::io;
 
+/// A short folder for a test's sockets: AF_UNIX paths are limited to about 104 bytes, and
+/// macOS's $TMPDIR alone can use half of that, so Unix tests use /tmp.
+pub fn test_root() -> std::path::PathBuf {
+    if cfg!(unix) {
+        "/tmp".into()
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 /// The GPU devices `pid` has open, as the operating system reports them.
 ///
 /// Linux: the `/dev/nvidia*` and `/dev/dri/*` device nodes among `/proc/<pid>/fd`'s links.
@@ -231,9 +241,10 @@ mod iokit {
 pub fn process_gone(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: signal zero checks existence without sending a signal.
+        // SAFETY: signal zero checks existence without sending a signal. Only ESRCH means
+        // there is no such process: EPERM is a live process this user may not signal.
         if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
-            return true;
+            return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         }
         #[cfg(target_os = "linux")]
         {
@@ -268,6 +279,12 @@ pub fn process_gone(pid: u32) -> bool {
 mod tests {
     use super::process_gone;
     use std::time::{Duration, Instant};
+
+    /// A process this user may not signal (EPERM) is alive, not gone: PID 1 always exists.
+    #[test]
+    fn a_process_another_user_owns_is_not_gone() {
+        assert!(!process_gone(1));
+    }
 
     /// An exited child this process has not waited for is still there: reaping it is ours. Once
     /// reaped it is gone.

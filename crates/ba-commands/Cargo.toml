@@ -10,6 +10,7 @@ ba-protocol = { path = "../ba-protocol" }
 ba-spec = { path = "../ba-spec" }
 ba-imaging = { path = "../ba-imaging" }
 ba-supervisor = { path = "../ba-supervisor" }
+blake3 = "1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 getrandom = { workspace = true }
@@ -23,8 +24,15 @@ psychoscript-std = { version = "=0.7.0", default-features = false, features = ["
 [features]
 # script.run's JavaScript VM; ba-daemon's "script" feature turns it on.
 script = ["dep:psychoscript", "dep:psychoscript-std"]
+# Failure injection for this crate's own tests (crate::file_rollback); never in a release build.
+test-hooks = []
+
+[target.'cfg(windows)'.dependencies]
+# GetFileInformationByHandle: a file's identity and link count (crate::file_rollback).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+ba-commands = { path = ".", features = ["test-hooks"] }
 ba-mcp = { path = "../ba-mcp" }
 base64 = { workspace = true }
 image = { workspace = true }

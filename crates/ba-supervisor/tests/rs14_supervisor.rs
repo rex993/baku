@@ -366,7 +366,7 @@ struct TempDir {
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = transport::test_root().join(format!(
+        let path = ba_test_support::test_root().join(format!(
             "ba-rs14-{tag}-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
@@ -1090,7 +1090,7 @@ fn session_id_validation() {
 
 #[test]
 fn runtime_root_is_the_override_as_given_else_one_home_folder() {
-    let explicit = transport::test_root().join("example");
+    let explicit = ba_test_support::test_root().join("example");
     assert_eq!(resolve_runtime_root(Some(&explicit)), explicit);
     // Change the environment of a child only: sibling tests are spawning their own daemons.
     const CASE: &str = "BA_TEST_RUNTIME_CASE";

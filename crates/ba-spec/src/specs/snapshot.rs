@@ -78,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "snapshot".into(),
             summary: "Restores the scene from a named snapshot or N steps back. → session.open: an unrelated file.".into(),
             description: "Opens the snapshot's .blend in the daemon.\nWith neither name nor steps, reloads the current snapshot; INVALID_STATE when there is none.\nNOT_FOUND when the target or a further undo step does not exist.".into(),
-            side_effects: "Replaces all in-memory scene data, clears the dirty flag; unsaved changes since the snapshot are lost and snapshot files are untouched.".into(),
+            side_effects: "Replaces all in-memory scene data, clears the dirty flag; unsaved changes since the snapshot are lost and snapshot files are untouched. Files image.save and fs.write overwrote since the snapshot are put back, unless changed outside Baku; files they made stay.".into(),
             cost_hint: "Reloads an in-memory .blend; grows with scene size.".into(),
             params_schema: json!({
                 "type": "object",
@@ -93,7 +93,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "properties": {
                     "name": {"type": "string", "description": "Snapshot that was restored."},
                     "object_count": {"type": "integer", "minimum": 0},
-                    "elapsed_ms": {"type": "number", "description": "Wall time spent loading."}
+                    "elapsed_ms": {"type": "number", "description": "Wall time spent loading."},
+                    "files": {"type": "object", "description": "Files put back: restored; kept_new (made since, left), changed_outside (left as they are), not_restored."}
                 },
                 "required": ["name", "object_count", "elapsed_ms"]
             }),

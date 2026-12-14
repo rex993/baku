@@ -69,12 +69,12 @@ fn still_result_schema(extra: Value) -> Value {
     props.insert("bytes".into(), json!({"type": "integer"}));
     props.insert(
         "render_ms".into(),
-        json!({"type": "number", "description": "Render plus encode time."}),
+        json!({"type": "number", "description": "Blender frame render time, excluding Baku's PNG encoding and comparison."}),
     );
     props.insert("first_render_in_session".into(), first_render_schema());
     props.insert(
         "elapsed_ms".into(),
-        json!({"type": "number", "description": "Wall time of the whole call."}),
+        json!({"type": "number", "description": "Server render time including worker startup, scene sync and preview, excluding client transport."}),
     );
     props.insert("stats".into(), stats_schema());
     props.insert("warnings".into(), render_warnings_schema());
@@ -85,7 +85,7 @@ fn still_result_schema(extra: Value) -> Value {
     json!({
         "type": "object",
         "properties": Value::Object(props),
-        "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats", "preview"],
+        "required": ["path", "frame", "width", "height", "bytes", "render_ms", "stats"],
         "additionalProperties": false
     })
 }
@@ -163,10 +163,53 @@ fn device_schema() -> Value {
 fn reference_result() -> Value {
     let shift = json!({"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "[dx, dy] px: the reference shows the render's content dx right and dy down of where the render has it; move the render's content by it to match."});
     let edge = json!({"type": ["number", "null"], "description": "Edge distance in px: the mean distance from each image's edges (Sobel, thinned, Otsu threshold) to the other's nearest edge, averaged both ways; null where neither has an edge."});
+    let mae = json!({"type": "number", "minimum": 0, "maximum": 255, "description": "Mean absolute RGB channel error in display bytes, before alignment."});
+    let guide = json!({
+        "type": "object",
+        "description": "Measured cues, not causes. Corrections point from render to fitted reference. Weak or negligible corrections are omitted.",
+        "properties": {
+            "geometry": {"type": "string", "enum": ["aligned", "offset", "ambiguous", "flat"], "description": "Aligned or offset only for a similarity supported by textured cells across the frame. Ambiguous: insufficient texture or agreement. Flat: missing edges."},
+            "inliers": {"type": "integer", "minimum": 0, "maximum": 16, "description": "Strong block matches consistent with the global transform, out of 16."},
+            "target_luma": {"type": "number", "minimum": 0, "maximum": 1, "description": "Mean fitted reference luma for comparison with stats.mean_luma."},
+            "edge_overlap": {"type": "number", "minimum": 0, "maximum": 1, "description": "Fraction of edges within 1 px of the other image's, averaged both ways before alignment; absent if either lacks edges."},
+            "if_camera": {"type": "string", "enum": ["camera.fit({reference,render,apply:true})", "camera.fit({points,apply:true})"], "description": "If matching pose: refine from this render and reference, or start from known world/pixel points when alignment is uncertain (4+ for pose, 6+ noncoplanar for pose_lens). Verify by rendering again."},
+            "reference_crop": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "Only when aspects differ: reference.crop, in source pixels."},
+            "to_ref": {
+                "type": "object",
+                "properties": {
+                    "shift_px": shift,
+                    "scale": {"type": "number", "description": "Multiply render content size about frame centre."},
+                    "cw_deg": {"type": "number", "description": "Rotate render content clockwise by this many degrees."},
+                    "ev_approx": {"type": "number", "description": "Approximate stops, positive to brighten. Median 2.2 log2(reference/render display luma), not a calibrated scene exposure."},
+                    "cast_rgb8": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "Signed RGB8 to add after matching brightness; median over cells."},
+                    "contrast_x": {"type": "number", "description": "Multiply contrast: median ratio of brightness-normalized luma spreads. Uses 4x4 render-pixel blocks, measured on the native crop when the reference is smaller."}
+                },
+                "additionalProperties": false
+            },
+            "mae8": mae,
+            "residual": {"type": "string", "enum": ["same", "small", "fine", "mixed", "coherent", "ambiguous"], "description": "Before alignment: fine differences mostly cancel in 4x4 pixel averages (possible noise or texture), coherent ones persist."},
+            "check": {"type": "string", "enum": ["samples vs texture"]},
+            "detail8": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "Fine luma detail [render, reference] at the coarser native resolution (median absolute diagonal Haar coefficient in display levels). Higher render detail can mean noise or texture even with a larger lighting error."},
+            "hotspot": {
+                "type": "object",
+                "description": "A grid cell with concentrated coarse RGB error.",
+                "properties": {
+                    "crop_px": {"type": "array", "items": {"type": "integer"}, "minItems": 4, "maxItems": 4, "description": "[x, y, width, height] in render pixels from top left."},
+                    "mae8": mae,
+                    "to_ref_rgb8": {"type": "array", "items": {"type": "integer"}, "minItems": 3, "maxItems": 3, "description": "Local mean RGB8 of reference minus render."}
+                },
+                "required": ["crop_px", "mae8", "to_ref_rgb8"],
+                "additionalProperties": false
+            }
+        },
+        "required": ["geometry", "inliers", "mae8", "residual", "target_luma"],
+        "additionalProperties": false
+    });
     json!({
         "type": "object",
         "description": "With the reference param: the render compared with the reference, fitted to the render's size.",
         "properties": {
+            "guide": guide,
             "width": {"type": "integer", "description": "The reference file's width."},
             "height": {"type": "integer"},
             "crop": {"type": "array", "items": {"type": "integer"}, "description": "[x, y, width, height] of the reference used, in reference pixels: all of it unless the aspects differ."},
@@ -213,7 +256,7 @@ fn reference_result() -> Value {
                 "additionalProperties": false
             }
         },
-        "required": ["width", "height", "crop", "scale", "aspect_differs", "global", "regions"],
+        "required": ["width", "height", "crop", "scale", "aspect_differs", "global", "regions", "guide"],
         "additionalProperties": false
     })
 }
@@ -240,7 +283,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             name: "render.frame".into(),
             category: "render".into(),
-            summary: "Render a still with overrides or a fast preview. → render.contact_sheet: grid; render.sequence: animation.".into(),
+            summary: "Render a still or preview. Compare to a reference for alignment and lighting cues.".into(),
             description: "Overrides (width, height, percentage, samples, engine, camera, file_format, film_transparent) and the rendered frame are restored after the call; persistent scene settings are unchanged.\nIn a GPU session the call takes a machine-wide GPU slot itself; call it directly, not inside a GPU lock script.\nGPU allocation failure fails the call with BLENDER_ERROR, details.gpu_out_of_memory=true, details.gpu_messages and the would-be result in details.result.".into(),
             side_effects: "Writes one image file to disk.".into(),
             cost_hint: "Grows with resolution, samples and scene complexity; preview presets are cheap.".into(),
@@ -252,7 +295,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Output image file or directory. Defaults to an auto-named file in the session's scratch directory."
+                        "description": "Output image file or directory. JPEG and EXR still paths cannot contain #. Defaults to an auto-named file in the session's scratch directory."
                     },
                     "width": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Width override in pixels."},
                     "height": {"type": "integer", "minimum": 4, "maximum": 65536, "description": "Height override in pixels."},
@@ -263,11 +306,17 @@ pub fn specs() -> Vec<CommandSpec> {
                     "file_format": {"type": "string", "enum": ["PNG", "JPEG", "OPEN_EXR"], "description": "Output format override (default: the scene's, which must be one of these); preset scene only, as the preview presets always write PNG."},
                     "film_transparent": {"type": "boolean", "description": "Transparent-film override."},
                     "device": device_schema(),
+                    "attach": {
+                        "type": "string",
+                        "enum": ["full", "small", "none"],
+                        "title": "Full comparison, current view ≤512px, or numbers only",
+                        "description": "Default full: attach the model preview (comparison if reference is set). Small shows just the new view, at most 512 px on its long edge. None omits preview, useful for intermediate trials. All modes write and measure the same full-resolution image."
+                    },
                     "reference": {
-                        "title": "Image to match: result.reference gives shift, scale, rotation and edge distance, overall and per region, and the attached image becomes render | reference | difference. The written render is unchanged",
+                        "title": "Target image. reference.guide gives camera.fit, colour, lighting and local error cues; global and regions measure alignment",
                         "type": "string",
                         "minLength": 1,
-                        "description": "A PNG or JPEG, fitted to the render: its largest centred crop with the render's aspect ratio, scaled to the render's size (result reference.crop, reference.scale, reference.aspect_differs). The difference panel is render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green."
+                        "description": "PNG or JPEG path, distinct from the output file. Largest centred crop with the render's aspect ratio, scaled to the render's size (reference.crop, reference.scale, reference.aspect_differs). With attach=full the difference panel is render minus reference luma: red brighter, blue darker, black equal; the reference's edges white, the render's green."
                     }
                 },
                 "additionalProperties": false
@@ -423,7 +472,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms, never below zero: the one-off warm-up the first tile paid, mostly shader compilation; an estimate."},
                     "warmup_render_ms": {"type": ["number", "null"], "description": "Wall time of the throwaway warm-up frame; null unless warmup was set."},
                     "first_render_in_session": {"type": "boolean", "description": "First use of this engine in the rendering process with warmup off."},
-                    "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
+                    "elapsed_ms": {"type": "number", "description": "Server render time including worker startup and scene sync, excluding client transport."},
                     "bytes": {"type": "integer"},
                     "preview": preview_result(),
                     "shots": {
@@ -566,7 +615,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "steady_frame_ms": {"type": ["number", "null"], "description": "Mean wall time of the frames that were not first in their chunk; null when every chunk has one frame."},
                     "warmup_ms": {"type": ["number", "null"], "description": "first_frame_ms - steady_frame_ms (>= 0): estimated one-off warm-up the first frame paid, mostly shader compilation on a cold daemon."},
                     "first_render_in_session": {"type": "boolean", "description": "First use of this engine in the rendering process."},
-                    "elapsed_ms": {"type": "number", "description": "Wall time of the whole call."},
+                    "elapsed_ms": {"type": "number", "description": "Server render time including worker startup and scene sync, excluding client transport."},
                     "video_path": {"type": ["string", "null"]},
                     "engine": {"type": "string"},
                     "samples": {"type": ["integer", "null"], "description": "Samples per frame (override, else the scene's); null for Workbench."},

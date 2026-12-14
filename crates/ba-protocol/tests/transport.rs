@@ -13,7 +13,7 @@ use std::time::Duration;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> PathBuf {
-    let path = transport::test_root().join(format!(
+    let path = ba_test_support::test_root().join(format!(
         "ba-transport-{tag}-{}-{}",
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)

@@ -26,10 +26,10 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Cursor, Write};
+use std::io::{BufReader, Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const PNG_B64: &str =
@@ -43,7 +43,7 @@ fn png_bytes() -> Vec<u8> {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = ba_protocol::transport::test_root()
+    let dir = ba_test_support::test_root()
         .join(format!("ba-mcp-rs17-{tag}-{}-{unique}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -236,6 +236,11 @@ struct FakeDaemon {
 impl FakeDaemon {
     /// Answer up to `expected` requests (one connection each) with a ba frame.
     fn start(root: &Path, expected: usize) -> Self {
+        Self::answering(root, expected, None)
+    }
+
+    /// [`FakeDaemon::start`], answering each routed command with `reply` instead of an echo.
+    fn answering(root: &Path, expected: usize, reply: Option<Value>) -> Self {
         let socket = root.join("fake-daemon.sock");
         let listener = ba_protocol::transport::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -268,11 +273,13 @@ impl FakeDaemon {
                                     .unwrap()
                                     .push((request.cmd, request.params.clone()));
                             }
-                            let mut response = Response::ok(
-                                request.id,
-                                json!({"ok":true,"pong":true,"session_id":"hero","echo":request.params}),
-                                0.0,
-                            );
+                            let answer = match &reply {
+                                Some(reply) if frame == 1 => reply.clone(),
+                                _ => {
+                                    json!({"ok":true,"pong":true,"session_id":"hero","echo":request.params})
+                                }
+                            };
+                            let mut response = Response::ok(request.id, answer, 0.0);
                             response.build = Some(env!("BA_BUILD_COMMIT").to_string());
                             write_frame(&mut stream, &response).unwrap();
                         }
@@ -425,19 +432,41 @@ fn check_modern_catalog(
 }
 
 /// The stdout of the stdio transport: the writer moves into the pool, the test keeps a
-/// handle to everything it wrote.
+/// handle to everything it wrote and can wait for lines to arrive.
 #[derive(Clone, Default)]
-struct SharedWriter(Arc<Mutex<Vec<u8>>>);
+struct SharedWriter(Arc<(Mutex<Vec<u8>>, Condvar)>);
+
+/// How long a reply may take before the test calls it lost: failure detection, not a timing
+/// check.
+const REPLY_DEADLINE: Duration = Duration::from_secs(120);
 
 impl SharedWriter {
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).expect("stdout is UTF-8")
+        String::from_utf8(self.0.0.lock().unwrap().clone()).expect("stdout is UTF-8")
+    }
+
+    /// Block until `count` complete lines were written.
+    fn wait_lines(&self, count: usize) {
+        let (bytes, written) = &*self.0;
+        let deadline = Instant::now() + REPLY_DEADLINE;
+        let mut bytes = bytes.lock().unwrap();
+        while bytes.iter().filter(|b| **b == b'\n').count() < count {
+            let now = Instant::now();
+            assert!(
+                now < deadline,
+                "{count} replies expected, got: {}",
+                String::from_utf8_lossy(&bytes)
+            );
+            bytes = written.wait_timeout(bytes, deadline - now).unwrap().0;
+        }
     }
 }
 
 impl Write for SharedWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        let (buffer, written) = &*self.0;
+        buffer.lock().unwrap().extend_from_slice(bytes);
+        written.notify_all();
         Ok(bytes.len())
     }
 
@@ -455,11 +484,30 @@ fn roundtrip(server: &mut McpServer, messages: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// Framing only: the real stdio transport over raw bytes, and the frames it read.
-fn serve_bytes(server: &mut McpServer, input: &[u8]) -> (Vec<Value>, usize) {
+/// The real stdio transport for a client that sends `input` and leaves only after it has read
+/// `replies` reply lines. Its stdin is a connection the client closes then, not a buffer that
+/// ends at once: closing stdin means the client left, and work still running gets only
+/// EOF_GRACE, so a reply that takes longer to build under load would be dropped.
+fn serve_client(server: &mut McpServer, input: &[u8], replies: usize) -> (SharedWriter, usize) {
+    let (mut client, stdin) = ba_protocol::transport::pair().expect("a connected pair");
     let output = SharedWriter::default();
-    let handled = ba_mcp::stdio::serve(server, Cursor::new(input.to_vec()), output.clone())
-        .expect("serve over memory never fails");
+    let (watch, input) = (output.clone(), input.to_vec());
+    let reader = std::thread::spawn(move || {
+        client.write_all(&input).expect("send the requests");
+        watch.wait_lines(replies);
+        // Dropping the client's end is its EOF, after every reply arrived.
+    });
+    let handled = ba_mcp::stdio::serve(server, BufReader::new(stdin), output.clone())
+        .expect("serve over a connected pair never fails");
+    reader
+        .join()
+        .expect("every reply arrived before the client left");
+    (output, handled)
+}
+
+/// Framing only: the real stdio transport over raw bytes, and the frames it read.
+fn serve_bytes(server: &mut McpServer, input: &[u8], replies: usize) -> (Vec<Value>, usize) {
+    let (output, handled) = serve_client(server, input, replies);
     let replies = output
         .text()
         .lines()
@@ -469,8 +517,9 @@ fn serve_bytes(server: &mut McpServer, input: &[u8]) -> (Vec<Value>, usize) {
     (replies, handled)
 }
 
+/// One frame, one reply.
 fn serve_text(server: &mut McpServer, input: &str) -> Vec<Value> {
-    serve_bytes(server, input.as_bytes()).0
+    serve_bytes(server, input.as_bytes(), 1).0
 }
 
 /// A tool result's structuredContent, checked against its text block: the same
@@ -1082,6 +1131,42 @@ fn modern_fixed_and_no_start_refuse_implicit_creation() {
     assert!(!has_session_record(&root), "attach never creates a session");
     fake.finish();
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Legacy selection is connection state. Switching or reconnecting under
+/// another name must not change a single byte of the model's cached prefix.
+#[test]
+fn a_session_name_never_enters_the_mcp_prefix() {
+    let prefix = |name: &str| {
+        let mut server = raw_registry(FakeClient::ok(json!({})));
+        server.set_output_schema(false);
+        server.enable_session_use(name, Box::new(|_| Box::new(FakeClient::ok(json!({})))));
+        let init = roundtrip(&mut server, &[initialize_message("2025-11-25")]);
+        let listing = legacy_list(&mut server);
+        let call = |id, args| {
+            json!({"jsonrpc":"2.0","method":"tools/call","id":id,
+            "params":{"name":"ba_session_use","arguments":args}})
+        };
+        let replies = roundtrip(
+            &mut server,
+            &[
+                call(2, json!({})),
+                call(3, json!({"name":"alternate"})),
+                call(4, json!({})),
+            ],
+        );
+        assert_eq!(text_payload(&replies[0])["session"], name);
+        assert_eq!(text_payload(&replies[2])["session"], "alternate");
+        assert_eq!(legacy_list(&mut server), listing);
+        (
+            init[0]["result"]["instructions"].clone(),
+            serde_json::to_vec(&listing).unwrap(),
+        )
+    };
+    let (instructions, listing) = prefix("shot-a");
+    let (other, other_listing) = prefix("different-shot");
+    assert_eq!(instructions, other);
+    assert_eq!(listing, other_listing);
 }
 
 /// Legacy keeps connection selection and gains the read-only logical list.
@@ -2266,6 +2351,268 @@ fn script_run_attaches_every_preview_it_lists() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+/// Client frame limit the replies are checked against (OpenCode's, the smallest known).
+const CLIENT_FRAME_LIMIT: usize = 16 << 20;
+
+/// The reply to request `id`: stateless calls run concurrently, so replies come in any order.
+fn reply_to(lines: &[String], id: i64) -> Value {
+    lines
+        .iter()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a JSON reply frame"))
+        .find(|reply| reply["id"] == id)
+        .unwrap_or_else(|| panic!("no reply to {id}"))
+}
+
+/// Every line the real stdio transport writes for `messages`, verbatim, to a client that reads
+/// the reply to each request before it leaves.
+fn serve_lines(server: &mut McpServer, messages: &[Value]) -> Vec<String> {
+    let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
+    let requests = messages.iter().filter(|m| m.get("id").is_some()).count();
+    let (output, _) = serve_client(server, input.as_bytes(), requests);
+    output
+        .text()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `count` distinct 1 MiB PNG previews, like a script's comparison composites.
+fn large_previews(dir: &Path, count: usize) -> Vec<String> {
+    (0..count)
+        .map(|i| {
+            let path = dir.join(format!("comparison-{i:02}.png"));
+            let mut bytes = png_bytes();
+            bytes.resize(1 << 20, i as u8);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// The previews that fit are attached in order; every path stays in the result and one warning
+/// names the rest. The reply stays within the client's frame, so the next call still works.
+fn check_bounded_previews(lines: &[String], paths: &[String]) {
+    assert_eq!(lines.len(), 2, "a reply and the ping's");
+    for line in lines {
+        assert!(
+            line.len() < CLIENT_FRAME_LIMIT,
+            "a {}-byte frame exceeds the client's limit",
+            line.len()
+        );
+    }
+    let reply = reply_to(lines, 1);
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{}", result["structuredContent"]);
+    let structured = &result["structuredContent"];
+    assert_eq!(structured["previews"], json!(paths));
+    let content = result["content"].as_array().unwrap();
+    let text: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(&text, structured, "text and structuredContent agree");
+    let attached = content.len() - 1;
+    assert!(
+        (1..paths.len()).contains(&attached),
+        "{attached} of {} attached",
+        paths.len()
+    );
+    for (i, block) in content[1..].iter().enumerate() {
+        assert_eq!(block["mimeType"], "image/png");
+        let bytes = STANDARD.decode(block["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bytes,
+            std::fs::read(&paths[i]).unwrap(),
+            "attached in order"
+        );
+    }
+    let warnings = structured["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "one omission warning: {warnings:?}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.starts_with(&format!(
+            "{} of {} preview images not attached",
+            paths.len() - attached,
+            paths.len()
+        )),
+        "{warning}"
+    );
+    for (i, path) in paths.iter().enumerate() {
+        assert_eq!(warning.contains(path.as_str()), i >= attached, "{warning}");
+    }
+    assert!(warning.contains("render_contact_sheet"), "{warning}");
+    let ping = reply_to(lines, 2);
+    assert_eq!(ping["id"], 2);
+    assert_eq!(
+        ping["result"]["resultType"].as_str().unwrap_or("complete"),
+        "complete"
+    );
+    assert!(ping.get("error").is_none(), "{ping}");
+}
+
+/// A result whose JSON alone is over the reply limit becomes a bounded error that says the call
+/// ran; the connection stays open for the next call.
+fn check_oversized_text(lines: &[String]) {
+    assert_eq!(lines.len(), 2, "a reply and the ping's");
+    for line in lines {
+        assert!(line.len() < CLIENT_FRAME_LIMIT, "{}-byte frame", line.len());
+    }
+    let reply = reply_to(lines, 1);
+    assert_eq!(reply["id"], 1);
+    let result = &reply["result"];
+    assert_eq!(result["isError"], true, "{reply}");
+    let error = &result["structuredContent"];
+    assert_eq!(error["code"], "REPLY_TOO_LARGE", "{reply}");
+    assert_eq!(error["retryable"], false);
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("The call completed"), "{message}");
+    assert!(!message.contains("rolled back"), "{message}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("REPLY_TOO_LARGE"),
+        "{reply}"
+    );
+    let ping = reply_to(lines, 2);
+    assert_eq!(ping["id"], 2);
+    assert!(ping.get("error").is_none(), "{ping}");
+}
+
+fn legacy_ping() -> Value {
+    json!({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+}
+
+fn legacy_script_call() -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "script_run", "arguments": {"code": "return 1;"}}
+    })
+}
+
+/// Stateless calls routed to a fake fixed-socket daemon that answers with `reply`.
+fn stateless_lines(tag: &str, reply: Value) -> Vec<String> {
+    let root = temp_dir(tag);
+    let fake = FakeDaemon::answering(&root, 1, Some(reply));
+    let options = SessionClientOptions {
+        session_id: "hero".to_string(),
+        runtime_dir: Some(root.clone()),
+        socket_path: Some(fake.socket.clone()),
+        autostart: false,
+        respect_env: false,
+        ..SessionClientOptions::default()
+    };
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut mcp = modern_server(FakeClient::ok(json!({})), vec![spec], options);
+    let lines = serve_lines(
+        &mut mcp,
+        &[
+            modern_call(
+                1,
+                "script_run",
+                json!({"session": "hero", "code": "return 1;"}),
+            ),
+            modern_request("ping", 2, json!({})),
+        ],
+    );
+    fake.finish();
+    let _ = std::fs::remove_dir_all(root);
+    lines
+}
+
+#[test]
+fn posted_review_skips_only_the_trials_on_both_mcp_routes() {
+    let dir = temp_dir("post-images");
+    let trial = dir.join("trial.jpg");
+    let selected = dir.join("take.png");
+    std::fs::write(&trial, [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+    std::fs::write(&selected, png_bytes()).unwrap();
+    // The missing trial must not even be opened: that would add another warning.
+    let result = json!({
+        "previews":[dir.join("missing.png"),trial,selected],
+        "post":{"preview":{"trials_omitted":2}},
+        "warnings":["Two trials not attached"]
+    });
+    let spec = SpecRegistry::find_command("script.run").unwrap();
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    for lines in [
+        serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
+        stateless_lines("post-images-modern", result.clone()),
+    ] {
+        let reply = reply_to(&lines, 1);
+        let payload = &reply["result"];
+        assert_eq!(payload["structuredContent"]["previews"], result["previews"]);
+        assert_eq!(payload["structuredContent"]["warnings"], result["warnings"]);
+        assert_eq!(payload["content"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["content"][1]["data"], PNG_B64);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// L2/9: one script rendered 20 distinct 512² comparisons. Their images are bounded together,
+/// over legacy and stateless MCP alike, instead of a frame the client cannot read.
+#[test]
+fn many_large_previews_stay_within_the_client_frame() {
+    let dir = temp_dir("many-previews");
+    let paths = large_previews(&dir, 20);
+    let result = json!({"summary": {}, "truncated": false, "result": "ranked", "previews": paths});
+
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    check_bounded_previews(
+        &serve_lines(&mut legacy, &[legacy_script_call(), legacy_ping()]),
+        &paths,
+    );
+    check_bounded_previews(&stateless_lines("many-previews-stateless", result), &paths);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A result too large to send even without images is replaced by an error naming the cause;
+/// the scene edit it reports is not undone, and the same connection serves the next call.
+#[test]
+fn an_oversized_text_result_becomes_a_bounded_error() {
+    let result = json!({"summary": {}, "truncated": false, "result": "x".repeat(13 << 20)});
+    let spec = SpecRegistry::find_command("script.run").expect("script.run");
+    let mut legacy = server(FakeClient::ok(result.clone()), vec![spec]);
+    check_oversized_text(&serve_lines(
+        &mut legacy,
+        &[legacy_script_call(), legacy_ping()],
+    ));
+    let lines = stateless_lines("oversized-stateless", result);
+    check_oversized_text(&lines);
+    let reply = reply_to(&lines, 1);
+    assert_eq!(reply["result"]["resultType"], "complete");
+}
+
+/// A reply within the limit is written exactly as before the bound existed.
+#[test]
+fn a_small_render_reply_is_unchanged() {
+    let dir = temp_dir("small-reply");
+    let png = dir.join("preview.png");
+    std::fs::write(&png, png_bytes()).unwrap();
+    let daemon = json!({"path": "/tmp/out.png", "preview": {"path": png.to_string_lossy()},
+                        "warnings": ["Blender: a render note"]});
+    let spec = SpecRegistry::find_command("render.frame").expect("render.frame");
+    let mut mcp = server(FakeClient::ok(daemon.clone()), vec![spec]);
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "render_frame", "arguments": {}}});
+    let lines = serve_lines(&mut mcp, &[call]);
+    let expected = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [
+                {"type": "text", "text": daemon.to_string()},
+                {"type": "image", "data": PNG_B64, "mimeType": "image/png"}
+            ],
+            "structuredContent": daemon,
+            "isError": false
+        }
+    });
+    assert_eq!(lines, vec![expected.to_string()]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A client checking calls against tools/list refuses a bmesh op entry without op, as the daemon does.
 #[test]
 fn bmesh_ops_entries_need_op_in_the_input_schema() {
@@ -2514,14 +2861,14 @@ fn framing_skips_blank_lines_and_counts_messages() {
     let fake = FakeClient::ok(json!({}));
     let mut mcp = server(fake, vec![test_spec("session.ping", false, false)]);
     let input = "\n\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n\n";
-    let (responses, handled) = serve_bytes(&mut mcp, input.as_bytes());
+    let (responses, handled) = serve_bytes(&mut mcp, input.as_bytes(), 1);
     assert_eq!(
         responses,
         vec![json!({"jsonrpc": "2.0", "id": 1, "result": {}})]
     );
     assert_eq!(handled, 1, "blank frames are not messages");
 
-    let (invalid, handled) = serve_bytes(&mut mcp, b"\xff\n");
+    let (invalid, handled) = serve_bytes(&mut mcp, b"\xff\n", 1);
     assert_eq!(handled, 1);
     assert_eq!(invalid[0]["error"]["code"], -32700);
     assert_eq!(invalid[0]["id"], Value::Null);

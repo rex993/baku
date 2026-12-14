@@ -85,13 +85,3 @@ pub fn remove_endpoint(endpoint: &Path) -> io::Result<()> {
         _ => Ok(()),
     }
 }
-
-/// Short temporary root for test sockets. macOS's $TMPDIR alone can use half of sun_path.
-#[doc(hidden)]
-pub fn test_root() -> std::path::PathBuf {
-    if cfg!(unix) {
-        "/tmp".into()
-    } else {
-        std::env::temp_dir()
-    }
-}

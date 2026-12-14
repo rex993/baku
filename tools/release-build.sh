@@ -27,7 +27,7 @@ platform=${PLATFORM:?set PLATFORM}
 lib=${BAKU_LIB_DIR:?set BAKU_LIB_DIR}
 die() { echo "release-build: $*" >&2; exit 1; }
 case "$platform" in
-  linux-x64) [ "$(uname -s)" = Linux ] || die "build $platform on Linux"; ext=tar.zst ;;
+  linux-x64) [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] || die "build $platform on Linux x86_64"; ext=tar.zst ;;
   darwin-arm64) [ "$(uname -s)" = Darwin ] || die "build $platform on macOS"; ext=tar.xz ;;
   *) die "unknown platform $platform" ;;
 esac

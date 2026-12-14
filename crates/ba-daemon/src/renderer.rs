@@ -255,6 +255,8 @@ pub struct Local {
     lane: Option<Lane>,
     cycles: String,
     working: bool,
+    /// The identity the last renderer that ran a task reported; kept when its lane retires.
+    identity: Option<Value>,
 }
 
 impl Local {
@@ -268,6 +270,7 @@ impl Local {
             lane: None,
             cycles: String::new(),
             working: false,
+            identity: None,
         }
     }
     fn retire(&mut self) {
@@ -381,6 +384,7 @@ impl RenderExecutor for Local {
         ));
         match result? {
             Message::Done(value, status) => {
+                self.identity = Some(status["identity"].clone());
                 self.status(status);
                 Ok(Outcome::Rendered(value))
             }
@@ -391,6 +395,9 @@ impl RenderExecutor for Local {
             Message::NeedBase => Ok(Outcome::NeedBase),
             _ => Err(self.broken("unexpected render reply")),
         }
+    }
+    fn identity(&self) -> Option<Value> {
+        self.identity.clone()
     }
     fn tick(&mut self) {
         let Some(lane) = self.lane.as_mut() else {
@@ -432,10 +439,20 @@ struct Replica {
     changed: Option<usize>,
     render_data: Option<ba_supervisor::gpu_slot::IdleHolder>,
     pressure_read: Instant,
+    /// [`render::renderer_identity`], refreshed when the Cycles device changes; an error is
+    /// carried as {"error"} so a recipe refuses to key on it.
+    identity: Value,
+}
+fn identity_of(engine: &BlenderEngine) -> Value {
+    render::renderer_identity(engine).unwrap_or_else(|error| {
+        crate::actor::log(&format!("renderer identity: {error}"));
+        json!({ "error": error })
+    })
 }
 impl Replica {
     fn status(&self) -> Value {
         let mut info = gpu::state(true, false);
+        info["identity"] = self.identity.clone();
         if let Some(revision) = self.revision {
             info["mirror"] = json!({"revision":revision,"changed_ids":self.changed});
         }
@@ -512,6 +529,7 @@ impl Replica {
                 .with_hint("Use AUTO or CPU, or apply_engine: false to store the preference without activating it.")
         })?;
         self.config.cycles_device = device.to_owned();
+        self.identity = identity_of(&self.engine);
         Ok(())
     }
 
@@ -684,6 +702,7 @@ pub fn serve() -> Result<(), String> {
         }
     };
     let mut replica = Replica {
+        identity: identity_of(&engine),
         engine,
         config: cfg,
         commands: HandlerRegistry::new(),

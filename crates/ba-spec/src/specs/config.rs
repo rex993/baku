@@ -1,13 +1,14 @@
 use crate::schema::{CommandExample, CommandPlane, CommandSpec};
 use ba_protocol::config::{
-    CYCLES_DEVICES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS, DEFAULT_MAX_PARKED_BYTES,
-    DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
-    HOST_POLICY_KEYS, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    CYCLES_DEVICES, DEFAULT_FILE_ROLLBACK_MAX_BYTES, DEFAULT_GPU_SLOTS, DEFAULT_MAX_GPU_SESSIONS,
+    DEFAULT_MAX_PARKED_BYTES, DEFAULT_PARKED_TTL_SECS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
+    DEFAULT_SHADER_CACHE_SIZE, FILE_ROLLBACK_MAX_BYTES_CEILING, HOST_POLICY_KEYS,
+    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
     SCRIPT_MAX_SOURCE_BYTES_CEILING, SHADER_CACHE_SIZE_CEILING,
 };
 use serde_json::{Value, json};
 
-const CONFIG_KEYS: [&str; 19] = [
+const CONFIG_KEYS: [&str; 20] = [
     "gpu",
     "default_engine",
     "cycles_device",
@@ -23,6 +24,7 @@ const CONFIG_KEYS: [&str; 19] = [
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "file_rollback_max_bytes",
     "tasks",
     "max_gpu_sessions",
     "max_parked_bytes",
@@ -59,7 +61,7 @@ fn config_properties() -> Value {
         "cache_dir": {
             "type": ["string", "null"],
             "minLength": 1,
-            "description": "Absolute path of the GPU shader and kernel cache shared by all daemons (NVIDIA's shader disk cache, Blender's SPIR-V and Vulkan pipeline caches, Cycles' OptiX and CUDA kernels): each daemon sets it as XDG_CACHE_HOME, which Blender honours on Linux. null: <runtime folder>/shader-cache."
+            "description": "Private local shader and kernel cache. null: <runtime folder>/shader-cache. To share across runtimes, use the same trusted local path, writable in each sandbox. BAKU_CACHE_DIR overrides the file; empty selects the runtime default. At startup this root overrides inherited XDG_CACHE_HOME, OPTIX_CACHE_PATH, CUDA_CACHE_PATH, __GL_SHADER_DISK_CACHE_PATH and MESA_SHADER_CACHE_DIR. A failed cache falls back to session scratch (session.info gpu.cache_fallback). Keep driver databases off network mounts."
         },
         "default_timeout_ms": {
             "type": "integer",
@@ -83,7 +85,7 @@ fn config_properties() -> Value {
             "minimum": 0,
             "maximum": SHADER_CACHE_SIZE_CEILING,
             "default": DEFAULT_SHADER_CACHE_SIZE,
-            "description": "Bound in bytes for everything in the shader cache (cache_dir). NVIDIA's driver gets half (__GL_SHADER_DISK_CACHE_SIZE, set by every daemon where an NVIDIA driver is present); a daemon starting or stopping drops Blender's least recently used SPIR-V entries until the whole cache fits. 0 keeps no shader cache."
+            "description": "Startup budget in bytes: half for NVIDIA GL/Vulkan or Mesa, one eighth each for OptiX and CUDA, the remainder for Blender SPIR-V (LRU at start and exit). Explicit kernel cache limits and driver opt-outs are honored. Driver granularity, overrides and independently managed kernel archives can affect total disk usage. 0 disables persistent caching; a fallback to session scratch otherwise keeps caching enabled."
         },
         "gpu_slots": {
             "type": "integer",
@@ -126,6 +128,13 @@ fn config_properties() -> Value {
             "maximum": SCRIPT_MAX_SOURCE_BYTES_CEILING,
             "default": DEFAULT_SCRIPT_MAX_SOURCE_BYTES,
             "description": "Cap on a script.run program's UTF-8 source and on each module file it imports. Env BAKU_SCRIPT_MAX_SOURCE_BYTES."
+        },
+        "file_rollback_max_bytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": FILE_ROLLBACK_MAX_BYTES_CEILING,
+            "default": DEFAULT_FILE_ROLLBACK_MAX_BYTES,
+            "description": "Cap on the previous contents kept of files image.save and fs.write overwrite, for script.run atomic and snapshot.restore."
         },
         "script_module_paths": {
             "type": "array",
@@ -206,7 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             name: "config.set".into(),
             category: "config".into(),
             summary: "Configure this session. persist:true updates all daemons. → script.run: scene settings.".into(),
-            description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu and cache_dir are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
+            description: "Values are validated against documented types and ranges.\nOne config truth: every daemon re-reads the config file when it changes (before each command, while idle and while queued for the GPU), so persist reaches running daemons too. Without persist the keys apply to this session only and stay over later file changes until it ends.\ngpu, cache_dir and shader_cache_size are read when a daemon starts (they choose its GPU backend and cache environment).\ndefault_engine does not retarget the open scene's render engine.\nHost policy keys are read only from the host config file and rejected here.".into(),
             side_effects: "Live config of this session daemon; with persist the set keys in the user config file (e.g. ~/.config/baku/config.json), which every running daemon then reads; never scene data.".into(),
             cost_hint: "Cheap.".into(),
             params_schema: {

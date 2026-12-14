@@ -1318,24 +1318,38 @@ mod tests {
         assert_eq!(b.others_reserved_mib, Some(1000));
     }
 
+    /// The holder process of [`a_dead_holders_reservation_vanishes`]: it locks the reservation
+    /// named by BA_TEST_RESERVATION as a daemon does and keeps it until it is killed.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "the reservation holder a_dead_holders_reservation_vanishes spawns and kills"]
+    fn reservation_holder() {
+        let path = std::env::var_os("BA_TEST_RESERVATION")
+            .expect("run by a_dead_holders_reservation_vanishes");
+        let file = open_lock_file(Path::new(&path)).unwrap();
+        assert!(try_lock(&file).unwrap(), "the reservation is free");
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
     /// A reservation whose holder died is no longer locked: the next decision removes it and
     /// admits the request it held back.
+    #[cfg(unix)]
     #[test]
     fn a_dead_holders_reservation_vanishes() {
-        let available = std::process::Command::new("flock")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !available {
-            return; // util-linux flock(1) not installed (and Windows has none)
-        }
         let prefix = prefix("dead-reserve");
         let dir = queue_dir(&prefix);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("{:03}-{:020}{RESERVE_SUFFIX}", PRIORITY_MAX, 0));
         std::fs::write(&file, format!("{:020}\n", 9000)).unwrap();
-        let mut holder = std::process::Command::new("flock")
-            .args(["-F", file.to_str().unwrap(), "sleep", "60"])
+        // This test binary, not flock(1): the holder exists on every Unix this runs on.
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gpu_slot::tests::reservation_holder",
+                "--ignored",
+            ])
+            .env("BA_TEST_RESERVATION", &file)
+            .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
         // Probe without removing: `reserved` would delete the file before the holder locks it.

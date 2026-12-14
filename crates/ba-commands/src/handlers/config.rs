@@ -46,6 +46,7 @@ pub const KEYS: &[&str] = &[
     "gpu_priority",
     "script_max_source_bytes",
     "script_module_paths",
+    "file_rollback_max_bytes",
     "tasks",
 ];
 
@@ -230,7 +231,8 @@ fn parse_env_value(key: &str, raw: &str) -> Option<Value> {
         | "shader_cache_size"
         | "gpu_slots"
         | "gpu_min_free_mib"
-        | "script_max_source_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
+        | "script_max_source_bytes"
+        | "file_rollback_max_bytes" => raw.trim().parse::<u64>().ok().map(|n| json!(n)),
         "gpu" => ba_protocol::GpuMode::parse(raw).map(ba_protocol::GpuMode::to_json),
         "gpu_slots_for_cpu_renders" | "tasks" => match raw.trim().to_ascii_lowercase().as_str() {
             "1" | "true" | "yes" | "on" => Some(json!(true)),
@@ -379,6 +381,14 @@ pub fn apply_update(cfg: &mut BaConfig, key: &str, value: &Value) -> Result<(), 
                 value,
                 1,
                 ba_protocol::config::SCRIPT_MAX_SOURCE_BYTES_CEILING,
+            )?
+        }
+        "file_rollback_max_bytes" => {
+            cfg.file_rollback_max_bytes = as_number(
+                key,
+                value,
+                0,
+                ba_protocol::config::FILE_ROLLBACK_MAX_BYTES_CEILING,
             )?
         }
         other => {

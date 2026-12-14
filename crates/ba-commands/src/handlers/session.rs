@@ -88,6 +88,13 @@ pub fn set_runtime_fs(fs: Option<String>) {
     let _ = RUNTIME_FS.set(fs);
 }
 
+// The cache belongs to the author, not the last renderer to report GPU state.
+static CACHE_FALLBACK: OnceLock<Value> = OnceLock::new();
+
+pub fn set_cache_fallback(root: &Path, reason: String) {
+    let _ = CACHE_FALLBACK.set(json!({"root":root,"reason":reason}));
+}
+
 /// [`idle_for`] in seconds, rounded like `uptime_s`.
 pub fn idle_seconds() -> f64 {
     (idle_for().as_secs_f64() * 1000.0).round() / 1000.0
@@ -165,6 +172,9 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         "snapshots": crate::handlers::snapshot::snapshot_rows(ctx.state),
         "build": build_info(),
     });
+    if let Some(cache) = CACHE_FALLBACK.get() {
+        info["gpu"]["cache_fallback"] = cache.clone();
+    }
     if let Some(err) = ctx.state.inputs.inspection_error() {
         info["gpu"]["input_error"] = json!(err);
     }
@@ -193,39 +203,24 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
                     format!("Cannot enumerate dependencies: {e}"),
                 )
             })?;
-        let gpu = if crate::render_executor::enabled() {
-            // The editor is CPU-only. Reserve even a cold worker to obtain its
-            // actual backend and driver. Volatile PID, VRAM and mirror state
-            // must not change the content key from probe to record.
-            crate::render_executor::probe(ctx.config)?;
-            let state = super::gpu::state(false, false);
-            if !state["worker_pid"].is_number()
-                || !state["version"].is_string()
-                || !state["renderer"].is_string()
-            {
+        // The editor renders nothing on a GPU itself: what this session produced on one came from
+        // the renderer that last ran its tasks. Read that, never reserve or start one here.
+        let gpu = match crate::render_executor::identity() {
+            None => json!("cpu session"),
+            Some(None) => json!("gpu session, nothing rendered on a GPU yet"),
+            Some(Some(identity)) if identity["error"].is_null() && identity.is_object() => identity,
+            Some(Some(identity)) => {
                 return Err(CommandError::new(
                     ErrorCode::InvalidState,
-                    "Cannot identify the renderer for this recipe",
-                ));
+                    format!(
+                        "The GPU renderer could not report its identity: {}",
+                        identity["error"]
+                            .as_str()
+                            .unwrap_or("no identity in its reply")
+                    ),
+                )
+                .with_hint("Omit recipe and publish with a plain put."));
             }
-            let identity = json!([
-                state["backend"],
-                state["vendor"],
-                state["renderer"],
-                state["version"],
-                state["cycles_device"]
-            ]);
-            info["gpu"] = state;
-            identity
-        } else if ctx.engine.gpu_enabled() {
-            let raw = ctx.engine.gpu_info_json().map_err(map_shim_err)?;
-            json!([
-                raw,
-                ctx.engine.cycles_get_device().map_err(map_shim_err)?,
-                super::render::last_cycles_device()
-            ])
-        } else {
-            json!("CPU")
         };
         let context = json!([
             digest,
@@ -233,14 +228,16 @@ fn handle_info(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
             blender_sys::lib_patch(),
             info["blender_version"],
             filepath,
-            ctx.config,
-            gpu
+            ctx.config
         ]);
         info["producer"] = json!(ba_supervisor::tasks::Producer::capture(
             &context,
+            &gpu,
             ctx.state.producer_generation,
             paths
         )?);
+        // Readable, so a caller can tell why a recipe key changed: what `gpu` hashes.
+        info["producer"]["renderer"] = gpu;
     }
     Ok(info)
 }
@@ -343,9 +340,9 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
         .engine
         .file_save(Path::new(path), copy, compress)
         .map_err(map_shim_err)?;
-    if !copy {
-        ctx.state.dirty = false;
-    }
+    // Save Copy doesn't update the open file. Autopack can change what
+    // lives in memory even when no edit preceded the save.
+    ctx.state.dirty = copy && (ctx.state.dirty || crate::mirror::may_autopack(ctx.engine));
     let mut result = json!({"path": path, "bytes": bytes});
     if let Some(problems) = crate::handlers::scene::problems(reopen_loss_issues(ctx), None) {
         result["problems"] = problems;

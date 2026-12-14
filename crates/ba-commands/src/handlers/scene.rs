@@ -614,15 +614,6 @@ fn attach_bounds(engine: &BlenderEngine, rows: &mut [Value]) -> Result<(), Comma
 // scene.inspect overview
 // ---------------------------------------------------------------------------
 
-/// Object names a collection node of the overview lists per type; past this the node reports
-/// names_omitted and `more` points at the filtered scene.inspect that lists them all.
-const OVERVIEW_NAMES: usize = 24;
-
-/// Longest a grouped array of the default overview reports: an action per take, a material per
-/// wardrobe or a marker per shot would otherwise be the whole result. The section reports
-/// `<section>_omitted` with the count, and detail: true (or the filtered command) lists them all.
-const OVERVIEW_SECTION_CAP: usize = 48;
-
 /// The shim's one-pass structural walk of the file (counts, collections, parents, armatures,
 /// actions, cameras, lights, materials, custom properties, anchors, libraries).
 fn gather_scene_overview(engine: &BlenderEngine) -> Result<Value, CommandError> {
@@ -637,11 +628,8 @@ fn gather_scene_overview(engine: &BlenderEngine) -> Result<Value, CommandError> 
     })
 }
 
-/// Nest the shim's flat collection list (each node with its parent) into the scene's tree,
-/// capping the name lists of very large collections. Returns the tree and how many names
-/// were left out.
-fn collection_tree(flat: Vec<Value>) -> (Vec<Value>, usize) {
-    let mut omitted = 0;
+/// Nest the shim's breadth-first collection list (each node with its parent).
+fn collection_tree(flat: Vec<Value>) -> Vec<Value> {
     let mut nodes: Vec<(Option<String>, Value)> = Vec::with_capacity(flat.len());
     for mut node in flat {
         let parent = node
@@ -653,18 +641,12 @@ fn collection_tree(flat: Vec<Value>) -> (Vec<Value>, usize) {
             if map.get("objects").and_then(Value::as_i64) == Some(0) {
                 map.remove("objects");
             }
-            if let Some(names) = map.get_mut("names").and_then(Value::as_object_mut) {
-                for list in names.values_mut() {
-                    if let Some(list) = list.as_array_mut()
-                        && list.len() > OVERVIEW_NAMES
-                    {
-                        omitted += list.len() - OVERVIEW_NAMES;
-                        list.truncate(OVERVIEW_NAMES);
-                    }
-                }
-                if names.is_empty() {
-                    map.remove("names");
-                }
+            if map
+                .get("names")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty)
+            {
+                map.remove("names");
             }
         }
         nodes.push((parent, node));
@@ -689,7 +671,7 @@ fn collection_tree(flat: Vec<Value>) -> (Vec<Value>, usize) {
         }
     }
     roots.reverse();
-    (roots, omitted)
+    roots
 }
 
 /// An anchor as the overview reports it: its name with the value and type of its "anchor"
@@ -732,19 +714,36 @@ fn drop_anchor_only_controls(controls: &mut Value) {
 /// classes, plus the scene's output settings, markers and shots.
 fn overview_sections(
     engine: &BlenderEngine,
-    frame_start: i64,
-    frame_end: i64,
-    cap_sections: bool,
-) -> Result<(Map<String, Value>, usize), CommandError> {
+    scene: &mut Map<String, Value>,
+    objects: &[Value],
+    compact: bool,
+) -> Result<(), CommandError> {
+    let frame_start = scene
+        .get("frame_start")
+        .and_then(Value::as_i64)
+        .unwrap_or(1);
+    let frame_end = scene
+        .get("frame_end")
+        .and_then(Value::as_i64)
+        .unwrap_or(250);
     let mut raw = gather_scene_overview(engine)?;
     let mut out = Map::new();
-    let mut omitted_names = 0;
     if let Some(map) = raw.as_object_mut() {
-        if let Some(Value::Array(flat)) = map.remove("collections") {
-            let (tree, omitted) = collection_tree(flat);
-            omitted_names = omitted;
-            if !tree.is_empty() {
-                out.insert("collections".into(), Value::Array(tree));
+        // Both shim walks use Main order. Join by object name (not data name) without
+        // evaluating the graph or reading RNA once per light.
+        for (key, kind) in [("cameras", "CAMERA"), ("lights", "LIGHT")] {
+            if let Some(items) = map.get_mut(key).and_then(Value::as_array_mut) {
+                let mut rows = objects.iter().filter(|row| row["type"] == kind);
+                for item in items {
+                    if let Some(row) = rows.find(|row| row["name"] == item["name"]) {
+                        for field in ["location", "rotation_euler"] {
+                            if let Some(v) = as_vec3(&row[field]) {
+                                item[field] = round_vec3(v);
+                            }
+                        }
+                        item["parent"] = row["parent"].clone();
+                    }
+                }
             }
         }
         if let Some(anchors) = map.get_mut("anchors") {
@@ -841,25 +840,21 @@ fn overview_sections(
             shape_control_props(props);
         }
     }
-    if cap_sections {
-        for section in ["actions", "materials", "parents", "custom_props", "markers"] {
-            let Some(items) = out.get_mut(section).and_then(Value::as_array_mut) else {
-                continue;
-            };
-            if items.len() > OVERVIEW_SECTION_CAP {
-                let omitted = items.len() - OVERVIEW_SECTION_CAP;
-                items.truncate(OVERVIEW_SECTION_CAP);
-                out.insert(format!("{section}_omitted"), json!(omitted));
-            }
-        }
-    }
     let mut sections = Value::Object(out);
     round_json_value(&mut sections);
     drop_unset_deep(&mut sections);
     let Value::Object(out) = sections else {
         unreachable!("sections stay an object")
     };
-    Ok((out, omitted_names))
+    scene.extend(out);
+    if compact {
+        // Budget the flat walk: even one root can contain the entire file.
+        crate::compact::bound_overview(scene);
+    }
+    if let Some(Value::Array(flat)) = scene.remove("collections") {
+        scene.insert("collections".into(), Value::Array(collection_tree(flat)));
+    }
+    Ok(())
 }
 
 /// Bounds this far out are Blender's "no limit" sentinels, not a range an agent can drive.
@@ -953,28 +948,26 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         if let Some(camera) = base.get("camera").filter(|v| !v.is_null()) {
             out.insert("camera".into(), camera.clone());
         }
-        let frame_start = base.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
-        let frame_end = base.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
-        let (sections, omitted_names) =
-            overview_sections(ctx.engine, frame_start, frame_end, true)?;
-        out.extend(sections);
         let engine_id = out.get("engine").and_then(Value::as_str).unwrap_or("");
         out.insert(
             "samples".into(),
             json!(scene_samples(ctx.engine, engine_id).unwrap_or(0)),
         );
-        if omitted_names > 0 {
-            out.insert("names_omitted".into(), json!(omitted_names));
-        }
+        let objects = base["objects"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        overview_sections(ctx.engine, &mut out, objects, true)?;
         return Ok(Value::Object(out));
     }
 
-    let raw = gather_scene_full(ctx.engine)?;
-    let mut rows: Vec<Value> = raw
-        .get("objects")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut raw = gather_scene_full(ctx.engine)?;
+    let Value::Array(mut rows) = raw["objects"].take() else {
+        return Err(CommandError::new(
+            ErrorCode::InternalError,
+            "Missing scene objects",
+        ));
+    };
     rows.iter_mut().for_each(round_json_value);
     filter_object_rows(&mut rows, params);
     if include_bounds {
@@ -985,7 +978,6 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         round_json_value(world);
     }
     if let Some(obj) = out.as_object_mut() {
-        obj.insert("objects".into(), Value::Array(rows));
         // The scene's collections are reported as the overview's tree, which a whole-scene
         // call gets below; the flat per-collection object lists are not a second shape.
         obj.remove("collections");
@@ -997,15 +989,9 @@ pub fn handle_inspect(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Va
         // detail on the whole scene is everything: the overview's grouped sections next to
         // the rows. A call that already picked objects stays the rows it asked for.
         if !include_bounds && !ROW_PARAMS.iter().any(|key| params.get(*key).is_some()) {
-            let frame_start = obj.get("frame_start").and_then(Value::as_i64).unwrap_or(1);
-            let frame_end = obj.get("frame_end").and_then(Value::as_i64).unwrap_or(250);
-            let (sections, omitted_names) =
-                overview_sections(ctx.engine, frame_start, frame_end, false)?;
-            obj.extend(sections);
-            if omitted_names > 0 {
-                obj.insert("names_omitted".into(), json!(omitted_names));
-            }
+            overview_sections(ctx.engine, obj, &rows, false)?;
         }
+        obj.insert("objects".into(), Value::Array(rows));
     }
     Ok(out)
 }

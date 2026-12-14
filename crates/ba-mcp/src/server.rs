@@ -506,19 +506,13 @@ impl McpServer {
             .to_string();
         self.protocol_version = version.clone();
         self.era = Era::Legacy;
-        let mut instructions = self.instructions.clone();
-        if let Some(sessions) = &self.sessions {
-            let current = &sessions.current;
-            instructions.push('\n');
-            instructions.push_str(&format!(
-                r#"Session: '{current}'. Switch with {SESSION_TOOL} {{"name":"film7-shot04"}}."#
-            ));
-        }
+        // Selection can change without a new handshake. Return it through
+        // ba_session_use({}), not in the cacheable instructions.
         Ok(json!({
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": false}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": instructions,
+            "instructions": self.instructions,
         }))
     }
 

@@ -7,7 +7,7 @@
 
 use serde_json::{Map, Value, json};
 
-/// Rows a compact scene.inspect lists when no limit is given.
+/// Maximum rows a compact scene.inspect lists when no limit is given.
 pub const COMPACT_ROWS: usize = 100;
 
 /// The compact form of `cmd`'s result (unchanged for commands without one).
@@ -23,30 +23,128 @@ pub fn compact(cmd: &str, params: &Value, out: &mut Value) {
     }
 }
 
-/// The overview form (no object rows) keeps its grouped sections and only names the rows it
-/// left out. A row form has no collection and material lists, no unset camera or world, rows
-/// without unset or default fields, and at most COMPACT_ROWS rows unless a limit was given
-/// (objects_omitted counts the rest).
+// MCP presents compact JSON as text. Count encoded bytes (including escapes), leaving
+// room for the omission counts, tree punctuation and the recovery call.
+const SCENE_BYTES: usize = 10 * 1024;
+const SECTION_CAP: usize = 48;
+
+fn bytes(value: &impl serde::Serialize) -> usize {
+    serde_json::to_vec(value).expect("JSON value").len()
+}
+
+/// Share one budget across all variable-length sections. Take one entry per section
+/// per pass so a crowd of lights cannot displace the scene's rigs, materials or shots.
+/// Collections are still breadth-first here, so a prefix keeps the ancestors intact.
+pub(crate) fn bound_overview(obj: &mut Map<String, Value>) {
+    let mut groups = Vec::new();
+    let mut names_omitted = 0;
+    for key in [
+        "cameras",
+        "lights",
+        "materials",
+        "collections",
+        "armatures",
+        "actions",
+        "anchors",
+        "markers",
+        "shots",
+        "parents",
+        "custom_props",
+        "libraries",
+        "objects_unlinked",
+        "collections_unlinked",
+    ] {
+        let Some(Value::Array(mut items)) = obj.remove(key) else {
+            continue;
+        };
+        let total = items.len();
+        if key == "cameras" {
+            if let Some(active) = obj.get("camera")
+                && let Some(i) = items.iter().position(|cam| cam["name"] == *active)
+            {
+                items[..=i].rotate_right(1);
+            }
+        } else if key == "materials" && total > SECTION_CAP {
+            items.sort_by_key(|mat| std::cmp::Reverse(mat["slots"].as_u64()));
+        } else if key == "collections" {
+            names_omitted = items
+                .iter()
+                .filter_map(|node| node["objects"].as_u64())
+                .sum::<u64>();
+        }
+        items.truncate(SECTION_CAP);
+        groups.push((key, total, items.into_iter(), Vec::new()));
+    }
+    let mut remaining = SCENE_BYTES.saturating_sub(bytes(obj));
+    for _ in 0..SECTION_CAP {
+        for (key, _, items, kept) in &mut groups {
+            let Some(mut item) = items.next() else {
+                continue;
+            };
+            if *key == "collections"
+                && let Some(by_type) = item["names"].as_object_mut()
+            {
+                // Even a single node can have hundreds of long, escaped names. Give
+                // every type a share rather than dropping the entire root and its children.
+                for list in by_type.values_mut().filter_map(Value::as_array_mut) {
+                    list.truncate(24);
+                }
+                if bytes(by_type) > 3072 {
+                    let share = 3072 / by_type.len().max(1);
+                    for list in by_type.values_mut().filter_map(Value::as_array_mut) {
+                        list.truncate(fitting_prefix(list, share));
+                    }
+                }
+            }
+            let cost = bytes(&item) + 1;
+            if cost > remaining {
+                // Never splice a property value, a bone list or a subtree into partial JSON.
+                if *key == "collections" {
+                    *items = Vec::new().into_iter();
+                }
+                continue;
+            }
+            remaining -= cost;
+            if *key == "collections"
+                && let Some(by_type) = item["names"].as_object()
+            {
+                for list in by_type.values().filter_map(Value::as_array) {
+                    names_omitted = names_omitted.saturating_sub(list.len() as u64);
+                }
+            }
+            kept.push(item);
+        }
+    }
+    for (key, total, _, kept) in groups {
+        if kept.len() < total {
+            obj.insert(format!("{key}_omitted"), json!(total - kept.len()));
+        }
+        if !kept.is_empty() {
+            obj.insert(key.into(), Value::Array(kept));
+        }
+    }
+    if names_omitted > 0 {
+        obj.insert("names_omitted".into(), json!(names_omitted));
+    }
+}
+
 fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
     if !obj.contains_key("objects") {
-        // The overview is already grouped and empty-class free; only the rows are left out,
-        // plus any grouped list past its cap (detail: true lists every entry).
-        let mut omitted = vec![
-            "each object's own row (transform, parent, modifiers, constraints, material slots \
-             and custom properties); scene.object_inspect reads one object in depth"
-                .to_string(),
-        ];
-        for (key, what) in [
-            ("actions_omitted", "actions"),
-            ("materials_omitted", "materials"),
-            ("parents_omitted", "parent entries"),
-            ("custom_props_omitted", "control objects"),
-            ("markers_omitted", "markers"),
-        ] {
-            if let Some(count) = obj.get(key).and_then(Value::as_i64) {
-                omitted.push(format!("{count} {what} past the first 48"));
+        let mut omitted = vec!["each object's own row".to_string()];
+        for (key, count) in obj.iter() {
+            if let Some(section) = key.strip_suffix("_omitted") {
+                if obj
+                    .get(section)
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.len() == SECTION_CAP)
+                {
+                    omitted.push(format!("{count} {section} past the first {SECTION_CAP}"));
+                } else {
+                    omitted.push(format!("{count} {section}"));
+                }
             }
         }
+        omitted.push("use scene.object_inspect with name for one, scene.inspect with name_prefix or type_filter for a group".into());
         more(
             obj,
             &omitted.join("; "),
@@ -62,13 +160,20 @@ fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
         .map(|(what, _)| what)
         .collect();
     drop_unset(obj, &["camera", "world"]);
-    let mut omitted = 0;
-    if let Some(Value::Array(rows)) = obj.get_mut("objects") {
-        if params.get("limit").is_none() && rows.len() > COMPACT_ROWS {
-            omitted = rows.len() - COMPACT_ROWS;
-            rows.truncate(COMPACT_ROWS);
-        }
-        for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+    let mut left_out = Vec::new();
+    if !lists.is_empty() {
+        left_out.push(format!("the {} list", lists.join(" and the ")));
+    }
+    if let Some(Value::Array(mut rows)) = obj.remove("objects") {
+        let selected = rows.len();
+        let budget = SCENE_BYTES.saturating_sub(bytes(obj));
+        let max_rows = if params.get("limit").is_some() {
+            selected
+        } else {
+            selected.min(COMPACT_ROWS)
+        };
+        let candidates = &mut rows[..max_rows];
+        for row in candidates.iter_mut().filter_map(Value::as_object_mut) {
             drop_unset(
                 row,
                 &[
@@ -85,25 +190,88 @@ fn scene_inspect(obj: &mut Map<String, Value>, params: &Value) {
             drop_default(row, "drivers_count", &json!(0));
             transform_defaults(row);
         }
-    }
-    let mut left_out = Vec::new();
-    if !lists.is_empty() {
-        left_out.push(format!("the {} list", lists.join(" and the ")));
-    }
-    if omitted > 0 {
-        obj.insert("objects_omitted".into(), json!(omitted));
-        left_out.push(format!(
-            "{omitted} object rows past the first {COMPACT_ROWS}"
-        ));
+        let mut keep = fitting_prefix(candidates, budget);
+        if keep < candidates.len() {
+            // A focused call that fits keeps its lists and properties intact.
+            let mut remaining = budget;
+            let mut shortened = false;
+            keep = 0;
+            for row in candidates {
+                let changed = shorten_row(row);
+                let Some(rest) = remaining.checked_sub(bytes(row) + 1) else {
+                    break;
+                };
+                remaining = rest;
+                shortened |= changed;
+                keep += 1;
+            }
+            if shortened {
+                left_out.push(
+                    "long row lists/properties (counts shown); narrow with name_prefix".into(),
+                );
+            }
+        }
+        if let Some(first_missing) = rows.get(keep) {
+            let omitted = selected - keep;
+            obj.insert("objects_omitted".into(), json!(omitted));
+            left_out.push(format!(
+                "{omitted} object rows starting at {}; use scene.object_inspect with name",
+                first_missing["name"]
+            ));
+            rows.truncate(keep);
+        }
+        obj.insert("objects".into(), Value::Array(rows));
     }
     if !left_out.is_empty() {
-        more(
-            obj,
-            &left_out.join(" and "),
-            "scene.inspect",
-            with_detail(params),
-        );
+        // A caller can send an arbitrarily long type_filter list or prefix. Don't put
+        // that back into the history; a full read still recovers every requested field.
+        let recovery = if bytes(params) <= 1024 {
+            with_detail(params)
+        } else {
+            left_out.push("filters too long to echo; recovery covers all objects".into());
+            json!({"detail": true, "name_prefix": "", "include_bounds": params["include_bounds"] == true})
+        };
+        more(obj, &left_out.join("; "), "scene.inspect", recovery);
     }
+}
+
+fn fitting_prefix(rows: &[Value], budget: usize) -> usize {
+    let mut used = 0;
+    rows.iter()
+        .take_while(|row| {
+            used += bytes(*row) + 1;
+            used <= budget
+        })
+        .count()
+}
+
+/// Prefer more named transforms and evaluated bounds over verbose attachments.
+fn shorten_row(row: &mut Value) -> bool {
+    let Some(row) = row.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for key in ["custom_props", "modifiers", "constraints"] {
+        if let Some(value) = row.get(key).filter(|v| bytes(*v) > 256) {
+            let count = match value {
+                Value::Object(props) => props.len(),
+                Value::Array(items) => items.len(),
+                _ => continue,
+            };
+            row.remove(key);
+            row.insert(format!("{key}_count"), json!(count));
+            changed = true;
+        }
+    }
+    if let Some(Value::Array(slots)) = row.get_mut("materials")
+        && slots.len() > 4
+    {
+        let extra = slots.len() - 4;
+        slots.truncate(4);
+        row.insert("materials_omitted".into(), json!(extra));
+        changed = true;
+    }
+    changed
 }
 
 /// Say what a compact result left out and the exact call that returns it.
@@ -255,6 +423,17 @@ fn same(a: &Value, b: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_partial_collection_count_cannot_wrap_the_omission_count() {
+        let mut overview = json!({"collections":[{"objects":1,"names":{"MESH":["a","b"]}}]});
+        bound_overview(overview.as_object_mut().unwrap());
+        assert!(overview.get("names_omitted").is_none());
+        assert_eq!(
+            overview["collections"][0]["names"]["MESH"],
+            json!(["a", "b"])
+        );
+    }
 
     #[test]
     fn drops_unset_values_and_defaults_only() {

@@ -17,10 +17,7 @@ install=$1
 src="${BA_CI_SRC:-${RUNNER_TEMP:?set BA_CI_SRC or RUNNER_TEMP}/src}"
 tag="$(sed -n 's/^BLENDER_TAG="\(.*\)"$/\1/p' "$here/build-blender.sh")"
 commit="$(sed -n 's/^BLENDER_COMMIT="\(.*\)"$/\1/p' "$here/build-blender.sh")"
-case "$(uname -s)" in
-  Darwin) platform=macos_arm64 ;;
-  *) platform=linux_x64 ;;
-esac
+platform="$(bash "$here/blender-platform.sh")"
 mkdir -p "$src"
 
 git clone -q --depth 1 --branch "$tag" https://projects.blender.org/blender/blender.git "$src/blender"
@@ -40,7 +37,7 @@ GIT_LFS_SKIP_SMUDGE=1 git -C "$libs" checkout -q FETCH_HEAD
 git -C "$libs" -c lfs.concurrenttransfers=16 lfs pull
 echo "lib/$platform at $lib_commit: $(du -sh "$libs" | cut -f1)"
 
-if [ "$platform" = linux_x64 ]; then
+if [[ $platform == linux_* ]]; then
   "$here/fetch-cycles-kernels.sh" "$src/blender-official"
   export PORTABLE_BLENDER_DIR="$src/blender-official"
 fi

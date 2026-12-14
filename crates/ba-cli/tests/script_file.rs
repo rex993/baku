@@ -23,8 +23,7 @@ fn ba(dir: &Path, runtime: &Path, session: &str, args: &[&str]) -> Output {
 
 #[test]
 fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors() {
-    let base =
-        ba_protocol::transport::test_root().join(format!("ba-script-file-{}", std::process::id()));
+    let base = ba_test_support::test_root().join(format!("ba-script-file-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let (prod, kit, runtime) = (base.join("prod"), base.join("kit"), base.join("rt"));
     for dir in [&prod.join("lib"), &kit, &runtime] {
@@ -92,6 +91,10 @@ fn script_file_imports_next_to_it_takes_module_paths_and_names_itself_in_errors(
     let details = &error["error"]["details"];
     assert_eq!(details["file"], serde_json::json!(bad), "{text}");
     assert_eq!(details["line"], 2, "{text}");
+    // The message names the site as <file>:<line>: too (a Windows path's drive colon makes the
+    // structured fields the portable check).
+    #[cfg(unix)]
+    assert!(text.contains(&format!("{}:2:", bad.display())), "{text}");
 
     let _ = ba(
         &base,

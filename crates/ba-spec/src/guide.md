@@ -7,11 +7,23 @@ Model
   Open a .blend once. Edit the live scene with
   bpy-identical JavaScript in script.run (D = bpy.data, C = bpy.context; no Python), save,
   render, look at the images. Never reopen a source .blend twice.
-  A round is one script.run: edit, then `await ba.session.save({path})` and
-  `await ba.render.frame({path, preset: 'scene', reference})` in the same program; MCP attaches
-  each render (the result's previews), so no separate render_frame call. reference is the image
-  to match, if any: judge the round by result.reference (shift_px, edge_distance_px per cell),
-  not by eye, and return it from a round helper.
+  A round is one script.run. Put the edit in code and the repeatable tail in post:
+  {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",
+   post:{save:"//take01.blend",preview:{reference:"//target.png"},
+         log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
+  // is the open .blend's directory. save writes a fresh copy without switching files.
+  Use a new name each round (take02.blend); existing output paths are refused.
+  preview uses render.frame; with save, it defaults to a sibling PNG at scene settings and
+  attaches the current view up to 512 px. Use attach:"full" for render | reference | difference.
+  Optional log appends a JSON object with the output paths under root after all steps succeed.
+  New files need a filesystem with hard links. By default a throw undoes scene edits,
+  fs.write and image.save. Posted copies, renders and log entries persist across restores.
+  Check post.error: the edit and completed files stand; retry only missing work.
+  Inspect post.preview.reference.guide. Offsets move the render toward the reference; match
+  pose first. ev_approx is display-based, positive to brighten. A large detail8 on the render
+  (first of two numbers) can mean noise or texture. Inspect samples before retuning lights.
+  If a round helper needs a measurement before commit, use `await ba.render.frame` inline
+  with attach:"none" for numeric trials. Look at the selected view, not every trial.
   Reusable helpers live in ESM .js modules under module_paths, applied to the open scene; no
   builder scripts that rebuild a scene. A helper the next programs need again (a projection, image
   loading): pass root and module_paths both as the work directory (fs writes only under
@@ -20,9 +32,7 @@ Model
   import { Vector } from 'mathutils'; import data from './look.json' with { type: 'json' });
   programs also have D, C, bpy and the mathutils names as globals.
   script.run takes the program inline as code; path only for an existing file.
-  When only a committed edit should produce a preview or snapshot, pass post to script.run.
-  A post.error stops those steps but leaves the edit in place. Use an inline call if the
-  program needs its result.
+  post.inspect reads the committed scene before save; post.checkpoint names a snapshot after preview.
   After an update: save, shut down, then open the saved file with the new build.
 
 Sessions
@@ -193,34 +203,38 @@ return out;
   Config keys: {config_keys}
 
 MCP primer
-  Baku: a CPU editor per scene and a separate warm GPU renderer. Open once. Never reset or reopen to inspect. Use scene_inspect
-  for an overview (name_prefix, limit), scene_object_inspect for one. MCP names use underscores;
-  inside script_run use await ba.scene.inspect({}). Use typed JSON; omit unused options.
-  In Code Mode use await tools.baku.<tool>(args) with your configured prefix.
-  Results: structuredContent, JSON text and images. Errors: isError, code then JSON; Code Mode throws the text.
-  ba_describe {"errors":true} lists errors.
-  ba_describe {"command":"render.frame","full":true} gives schemas and examples;
-  ba_describe {"topic":"Actions, slots, keys"} shows the animation recipe. For RNA and operators
-  use schema_search and schema_describe. See topics 'bpy to JS' and 'Blender 5.3 itself'.
-  Edit in script_run: JavaScript, D=bpy.data, C=bpy.context, no Python. Pass code or an existing
-  file path. Example with output paths and a target image in params:
-  const ob=D.objects.get('Hero'); ob.location=[1,0,0]; C.view_layer.update();
-  const p=await ba.camera.project({objects:[ob.name],exact:true});
-  await ba.session.save({path:params.blend});
-  const result=await ba.render.frame({path:params.image,preset:'scene',reference:params.target});
-  return {objects:p.objects,stats:result.stats,reference:result.reference};
-  Render inline when the program needs the result. For work only after commit, use
-  post:{inspect:{name_prefix:"Hero"},preview:{width:512,height:512},checkpoint:"take1"}.
-  post.error stops the steps; the edit stands. MCP attaches previews. Judge lighting by
-  stats.mean_luma and stats.clipped_pct; compare a target with result.reference (shift_px).
-  Use render_contact_sheet for a grid or render_sequence for every frame.
-  A throw rolls back scene edits by default, not files. Check details.rolled_back. Errors:
-  {code,fix_hint,retryable,details}; apply details.fix. Retry only if retryable.
-  Jobs: background:true is refused inside script_run. Submit outside, job_wait with job_id.
-  A job holds its session; work in another. Without GPU use Cycles CPU. Save before session_shutdown. Close only your sessions.
-  JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Use Vector([1,2,3]) and Array.from(D.objects).
-  f(k=v) becomes f({k:v}); temp_override is an operator's second argument. Use coll.get(name)
-  for keys like keys/get/new; ob.typo=v is refused, ob['k']=v sets a custom property.
-  Update the view layer before reading matrix_world. Set root for fs: read/write UTF-8 text,
-  stat accepts binary files. For binary glTF use a .glb path and omit format. To append:
+  Baku: one live scene/session. Open once; never reset or reopen to inspect.
+  Start: scene_inspect {} (type_filter, name_prefix, limit); scene_object_inspect for one.
+  In script_run: await ba.scene.inspect({}).
+  MCP: typed JSON, underscored names. Code Mode: await tools.baku.<tool>(args).
+  Results: structuredContent, text, images. isError: code then JSON; Code Mode throws the text.
+  ba_describe {"command":"render.frame","full":true} for schemas/examples, {"errors":true} for codes.
+  Topics: {"topic":"Actions, slots, keys"}, 'bpy to JS', 'Blender 5.3 itself'. RNA: schema_search, schema_describe.
+  script_run: JavaScript (D=bpy.data, C=bpy.context), code or existing path.
+  One round = one script_run: edit, await ba.session.save, await ba.render.frame;
+  post runs both after commit, no separate render_frame. // = .blend directory:
+  {root:"//",code:"D.objects.get('Hero').location=[1,0,0]",post:{save:"//take01.blend",preview:{reference:"//target.png"},log:{path:"takes.jsonl",entry:{round:1,rationale:"shift right"}}}}
+  post.save: new name each round (take02…); existing paths are refused. Copy + sibling PNG at scene settings,
+  current view attached. Optional log adds absolute blend and png on success.
+  On post.error edits and outputs stand. Throws undo edits, fs.write and image.save by default.
+  Compare post.preview.reference.guide (inline: result.reference.guide), stats.mean_luma,
+  stats.clipped_pct and detail8 [render,target]. Check samples vs texture.
+  Trials: await ba.render.frame({reference:params.target,attach:"none"}); attach:"full" shows the diff.
+  Use render_contact_sheet for grids, render_sequence for animation.
+  Pose: camera_fit points. Refine a close view before edits:
+  await ba.camera.fit({reference:target, render:lastPng, apply:true}); verify the render, not just rms_px.
+  Reuse: root=dir, module_paths=[dir], fs.write('h.js',src) once, then import {f} from './h.js'.
+  Errors: {code,fix_hint,retryable,details}. Check details.rolled_back; apply details.fix. Retry only if retryable.
+  background:true is refused inside script_run; submit outside, job_wait with job_id.
+  A job holds its session; work in another. No GPU? Cycles CPU. Save before session_shutdown. Close only yours.
+  JS: v*2 throws; use v.mul(2), v.add(u), m.matmul(v). Vector([1,2,3]); Array.from(D.objects).
+  Matrix, Euler, Quaternion and Color are functions, no new; m.row(i), m.col(i) are methods.
+  f(k=v) becomes f({k:v}); temp_override is an operator's second argument. coll.get(name) for keys
+  like keys/get/new; ob.typo=v is refused, ob['k']=v sets a custom property.
+  C.view_layer.update() before reading matrix_world. Set root for fs.read, fs.write, fs.list,
+  fs.exists, fs.stat (UTF-8 text; stat accepts binary). No writeFile or appendFile;
+  append with fs.write(p,(fs.exists(p)?fs.read(p):'')+text).
+  Pixels: const px=new Float32Array(im.pixels.length); im.pixels.foreach_get(px), not Array.from.
+  Save with await ba.image.save({image:im.name,path}), not im.save().
+  Binary glTF: .glb path, omit format. To append:
   const got=D.libraries.load(path,{objects:[name]}); C.scene.collection.objects.link(got.objects[0]);

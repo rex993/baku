@@ -3,8 +3,8 @@
 //! transform.
 
 use ba_imaging::align::{
-    CellPrior, Luma, block_match, compare, comparison_composite, distance_to, edges, fit_reference,
-    match_cells,
+    CellPrior, Geometry, Luma, Residual, block_match, compare, comparison_composite, distance_to,
+    edges, fit_reference, match_cells,
 };
 use image::{Rgb, RgbImage};
 
@@ -84,8 +84,13 @@ fn known_transforms_are_recovered() {
             ([5.0, 3.0], 0.95, -2.0),
         ] {
             let (render, reference) = pair(w, h, shift, scale, rotation);
-            let t = compare(&render, &reference, 4).transform;
+            let comparison = compare(&render, &reference, 4);
+            let t = comparison.transform;
+            let guide = comparison.guide;
             let case = format!("{w}x{h} shift {shift:?} scale {scale} rotation {rotation}: {t:?}");
+            assert_eq!(guide.geometry, Geometry::Offset, "{case} {guide:?}");
+            assert_ne!(guide.residual, Residual::Fine, "{case} {guide:?}");
+            assert!(guide.edge_overlap.unwrap() < 1.0, "{case} {guide:?}");
             assert!((t.shift[0] - shift[0]).abs() <= 0.1, "{case}");
             assert!((t.shift[1] - shift[1]).abs() <= 0.1, "{case}");
             assert!((t.scale - scale).abs() <= 0.001, "{case}");
@@ -131,6 +136,11 @@ fn block_matches_report_each_cells_shift() {
 fn identical_images_have_no_shift_and_no_distance() {
     let (render, _) = pair(320, 240, [0.0, 0.0], 1.0, 0.0);
     let c = compare(&render, &render, 4);
+    assert_eq!(c.guide.geometry, Geometry::Aligned);
+    assert_eq!(c.guide.residual, Residual::Same);
+    assert_eq!(c.guide.edge_overlap, Some(1.0));
+    assert_eq!(c.guide.mae8, 0.0);
+    assert!(c.guide.hotspot.is_none());
     let t = c.transform;
     assert!(t.shift[0].abs() < 1e-9 && t.shift[1].abs() < 1e-9, "{t:?}");
     assert!(
@@ -150,6 +160,207 @@ fn identical_images_have_no_shift_and_no_distance() {
     let (_, moved) = pair(320, 240, [9.0, 0.0], 1.0, 0.0);
     let c = compare(&render, &moved, 4);
     assert!(c.edge_distance.unwrap() > 1.0, "{c:?}");
+}
+
+// Enough texture for matching and an unclipped range for the photometric corrections.
+fn texture() -> RgbImage {
+    RgbImage::from_fn(128, 128, |x, y| {
+        let n = (x / 8 * 13 + y / 8 * 23 + x * y / 64) % 63;
+        Rgb([64 + 2 * n as u8; 3])
+    })
+}
+
+#[test]
+fn a_shifted_smooth_gradient_is_not_a_color_cast() {
+    // A translated ramp still correlates almost perfectly with an unshifted
+    // window. There are no landmarks from which to infer either pose or tint.
+    let ramp = |dx: u32| {
+        RgbImage::from_fn(256, 256, |x, y| {
+            Rgb([((x + dx) / 2) as u8, (y / 2) as u8, 64])
+        })
+    };
+    let g = compare(&ramp(0), &ramp(20), 4).guide;
+    assert_eq!(g.geometry, Geometry::Ambiguous, "{g:?}");
+    assert!(g.ev_approx.is_none() && g.cast_rgb8.is_none() && g.contrast_x.is_none());
+}
+
+#[test]
+fn fitting_a_small_target_does_not_prescribe_a_contrast_change() {
+    use ba_imaging::align::compare_with_reference;
+    use image::imageops::{FilterType, resize};
+
+    let render = RgbImage::from_fn(256, 256, |x, y| {
+        let tile = (x / 6 * 13 + y / 6 * 23 + x * y / 64) % 63;
+        Rgb([64 + 2 * tile as u8; 3])
+    });
+    let path = std::env::temp_dir().join(format!("ba-contrast-{}.png", std::process::id()));
+    let mut small = resize(&render, 64, 64, FilterType::Triangle);
+    small.save(&path).unwrap();
+    let rgba = image::DynamicImage::ImageRgb8(render).into_rgba8();
+    let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    assert_eq!(result.fit.scale, 4.0);
+    let g = result.comparison.guide;
+    assert!(g.contrast_x.is_none(), "{g:?}");
+    for pixel in small.pixels_mut() {
+        pixel.0 = pixel
+            .0
+            .map(|v| (127.0 + 0.6 * (f64::from(v) - 127.0)).round() as u8);
+    }
+    small.save(&path).unwrap();
+    let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    let g = result.comparison.guide;
+    assert!(
+        g.contrast_x.is_some_and(|x| (x - 0.6).abs() < 0.05),
+        "{g:?}"
+    );
+
+    // Only the native crop is relevant; unrelated side bars must not
+    // change the result.
+    let mut wide = RgbImage::new(96, 64);
+    image::imageops::replace(&mut wide, &small, 16, 0);
+    wide.save(&path).unwrap();
+    let cropped = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(cropped.fit.crop, [16, 0, 64, 64]);
+    assert_eq!(cropped.comparison.guide.contrast_x, g.contrast_x);
+}
+
+#[test]
+fn a_small_missing_object_is_not_averaged_away() {
+    let a = RgbImage::from_pixel(512, 512, Rgb([24; 3]));
+    let mut b = a.clone();
+    for y in 126..140 {
+        for x in 216..230 {
+            b.put_pixel(x, y, Rgb([230, 120, 48]));
+        }
+    }
+    let g = compare(&a, &b, 4).guide;
+    let [x, y, w, h] = g.hotspot.as_ref().expect("missing object").crop_px;
+    assert!(
+        (x..x + w).contains(&223) && (y..y + h).contains(&133),
+        "{g:?}"
+    );
+    assert_ne!(g.residual, Residual::Small);
+}
+
+#[test]
+fn photometric_hints_point_from_render_to_reference_and_reduce_error() {
+    let render = texture();
+    for (gain, contrast, cast) in [(1.1, 1.15, [10, -2, -10]), (0.85, 0.8, [-10, 2, 10])] {
+        let apply = |gain: f64, contrast: f64, rgb: [i16; 3]| {
+            RgbImage::from_fn(128, 128, |x, y| {
+                let l = f64::from(render.get_pixel(x, y)[0]);
+                let v = (126.0 + contrast * (l - 126.0)) * gain;
+                Rgb(rgb.map(|c| (v + f64::from(c)).round() as u8))
+            })
+        };
+        let reference = apply(gain, contrast, cast);
+        let g = compare(&render, &reference, 4).guide;
+        assert_eq!(g.geometry, Geometry::Aligned, "{g:?}");
+        let ev = g.ev_approx.unwrap();
+        let c = g.contrast_x.unwrap();
+        let rgb = g.cast_rgb8.unwrap();
+        assert!((ev - gain.log2() * 2.2).abs() < 0.08, "{g:?}");
+        assert!((c - contrast).abs() < 0.05, "{g:?}");
+        assert!((0..3).all(|i| (rgb[i] - cast[i]).abs() <= 2), "{g:?}");
+        let corrected = apply((ev / 2.2).exp2(), c, rgb);
+        assert!(
+            compare(&corrected, &reference, 4).guide.mae8 < g.mae8 / 3.0,
+            "{g:?}"
+        );
+    }
+}
+
+#[test]
+fn fine_grain_and_a_local_nearly_equal_luma_color_error_are_distinct() {
+    let reference = texture();
+    let mut state = 719u32;
+    let noisy = RgbImage::from_fn(128, 128, |x, y| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let delta = (state >> 27) as i16 - 16;
+        Rgb(reference
+            .get_pixel(x, y)
+            .0
+            .map(|v| (i16::from(v) + delta) as u8))
+    });
+    let g = compare(&noisy, &reference, 4).guide;
+    assert_eq!(g.residual, Residual::Fine, "{g:?}");
+    assert!(
+        g.hotspot.is_none() && g.ev_approx.is_none() && g.contrast_x.is_none(),
+        "{g:?}"
+    );
+
+    let mut recolored = reference.clone();
+    for y in 32..64 {
+        for x in 96..128 {
+            let p = recolored.get_pixel_mut(x, y);
+            p[0] += 60;
+            p[1] -= 18;
+        }
+    }
+    let g = compare(&recolored, &reference, 4).guide;
+    assert_eq!(g.residual, Residual::Coherent, "{g:?}");
+    let hot = g.hotspot.as_ref().unwrap();
+    assert_eq!(hot.crop_px, [96, 32, 32, 32]);
+    assert_eq!(hot.to_ref_rgb8, [-60, 18, 0]);
+    assert_eq!(hot.mae8, 26.0);
+    assert!(g.cast_rgb8.is_none() && g.ev_approx.is_none(), "{g:?}");
+}
+
+#[test]
+fn excess_detail_survives_a_larger_lighting_error_at_different_resolutions() {
+    use ba_imaging::align::compare_with_reference;
+    use image::imageops::{FilterType, resize};
+
+    let target = texture();
+    let path = std::env::temp_dir().join(format!("ba-grain-{}.png", std::process::id()));
+    target.save(&path).unwrap();
+    let base = resize(&target, 256, 256, FilterType::Lanczos3);
+    let mut seed = 71_u32;
+    for grain in [false, true] {
+        let mut rgba = image::DynamicImage::ImageRgb8(base.clone()).to_rgba8();
+        for pixel in rgba.pixels_mut() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let delta = 12 + if grain { (seed >> 26) as i8 - 32 } else { 0 };
+            for channel in &mut pixel.0[..3] {
+                *channel = channel.saturating_add_signed(delta);
+            }
+        }
+        let result = compare_with_reference(256, 256, &rgba, false, &path, false).unwrap();
+        let guide = result.comparison.guide;
+        assert_ne!(guide.residual, Residual::Fine, "{guide:?}");
+        assert_eq!(result.detail8.is_some(), grain, "{guide:?}");
+        assert!(result.composite.is_none());
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn flat_tiny_and_unrelated_frames_do_not_validate_a_pose() {
+    let empty = RgbImage::new(0, 0);
+    let g = compare(&empty, &empty, 4).guide;
+    assert_eq!(g.residual, Residual::Ambiguous);
+    assert!(g.mae8.is_finite());
+    let grey = RgbImage::from_pixel(64, 64, Rgb([75; 3]));
+    let brighter = RgbImage::from_pixel(64, 64, Rgb([150; 3]));
+    let g = compare(&grey, &brighter, 4).guide;
+    assert_eq!(g.geometry, Geometry::Flat, "{g:?}");
+    assert!((g.ev_approx.unwrap() - 2.2).abs() < 0.01);
+    assert!(g.edge_overlap.is_none() && g.contrast_x.is_none());
+    for (w, h) in [(1, 1), (3, 5), (65, 47)] {
+        let black = RgbImage::new(w, h);
+        let white = RgbImage::from_pixel(w, h, Rgb([255; 3]));
+        let g = compare(&black, &white, 4).guide;
+        assert_eq!(g.geometry, Geometry::Flat, "{g:?}");
+        assert_eq!(g.edge_overlap, None);
+        assert!(g.ev_approx.is_none() && g.contrast_x.is_none());
+        assert_eq!(g.mae8, 255.0);
+        assert!(g.hotspot.is_none());
+    }
+    let other = RgbImage::from_fn(128, 128, |x, y| Rgb([((x ^ y) % 32 * 8) as u8; 3]));
+    let g = compare(&texture(), &other, 4).guide;
+    assert_eq!(g.geometry, Geometry::Ambiguous, "{g:?}");
+    assert!(g.ev_approx.is_none() && g.contrast_x.is_none() && g.cast_rgb8.is_none());
 }
 
 #[test]

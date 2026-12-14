@@ -18,8 +18,7 @@ struct Scratch {
 
 impl Scratch {
     fn new(tag: &str) -> Self {
-        let dir = ba_protocol::transport::test_root()
-            .join(format!("ba-sbx-{tag}-{}", std::process::id()));
+        let dir = ba_test_support::test_root().join(format!("ba-sbx-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Self { dir, runtime: None }

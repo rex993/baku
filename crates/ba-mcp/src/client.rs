@@ -411,8 +411,6 @@ pub struct SessionClientOptions {
     pub respect_env: bool,
     /// Optional explicit ba-daemon binary (otherwise discovered).
     pub daemon_bin: Option<PathBuf>,
-    /// Arguments for the supervised worker, e.g. `--residency` on a CPU-only host.
-    pub daemon_args: Vec<std::ffi::OsString>,
     /// Optional explicit ba CLI binary used for 'ba daemon start'.
     pub cli_bin: Option<PathBuf>,
 }
@@ -427,7 +425,6 @@ impl Default for SessionClientOptions {
             autostart: true,
             respect_env: true,
             daemon_bin: None,
-            daemon_args: Vec::new(),
             cli_bin: None,
         }
     }
@@ -706,7 +703,6 @@ impl SessionClient {
         if let Some(ref daemon_bin) = self.options.daemon_bin {
             mgr.set_daemon_program(daemon_bin.clone());
         }
-        mgr.daemon.args.clone_from(&self.options.daemon_args);
         let outcome = mgr
             .ensure_running_outcome(&self.options.session_id)
             .map_err(|error| {

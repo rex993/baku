@@ -231,6 +231,49 @@ fn previews_are_model_sized(eng: &BlenderEngine) {
         json!({"code": "D.objects.get('Cube').location.z = 0; return 'ok';"}),
     );
     assert_eq!(mcp_images(&edit_only), vec![], "{edit_only}");
+
+    // A numeric trial and the selected view are one decision. Comparing with
+    // the same target does not make MCP send it (and a heatmap) all over again.
+    let probe = dir.join("probe.png");
+    let selected = dir.join("selected.png");
+    let review = ok!(
+        "script.run",
+        json!({"code":r#"
+            const trial=await ba.render.frame({path:params.probe,attach:"none"});
+            const view=await ba.render.frame({path:params.selected,width:768,height:384,
+                                               reference:params.probe,attach:"small"});
+            return [trial.stats.width,view.reference.width,view.stats.width];
+        "#, "params":{"probe":probe,"selected":selected}}),
+    );
+    assert_eq!(review["result"], json!([64, 64, 768]), "{review}");
+    assert_eq!(mcp_images(&review), [("image/jpeg".into(), (512, 256))]);
+    assert_eq!(ba_imaging::image_dimensions(&selected).unwrap(), (768, 384));
+    assert!(probe.is_file());
+
+    let frame = specs.get("render.frame").unwrap();
+    let trial = ok!(
+        "render.frame",
+        json!({"reference":probe, "attach":"none", "path":dir.join("trial.png")}),
+    );
+    assert!(trial.get("preview").is_none());
+    assert_eq!(trial["reference"]["global"]["shift_px"], json!([0., 0.]));
+    assert!(ba_spec::validate_params(&trial, &frame.result_schema).is_empty());
+    let receipt = ba_mcp::result::tool_result(frame, &trial);
+    assert_eq!(receipt["content"].as_array().unwrap().len(), 1);
+    assert_eq!(receipt["structuredContent"], trial);
+    for (format, transparent) in [("JPEG", false), ("OPEN_EXR", true), ("PNG", true)] {
+        let small = ok!(
+            "render.frame",
+            json!({
+                "file_format":format, "film_transparent":transparent, "width":256, "height":640,
+                "attach":"small", "path":dir.join(format!("thin.{format}")),
+            })
+        );
+        let img = check_preview(&small);
+        assert_eq!(img.dimensions(), (205, 512));
+        assert_eq!(img.color().has_alpha(), transparent, "{small}");
+        assert_eq!(small["stats"]["height"], 640);
+    }
     // inline_thumbnail is gone: the preview is the one picture.
     let err = call(
         "render.frame",

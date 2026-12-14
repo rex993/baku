@@ -26,6 +26,8 @@ pub(super) struct Prepared {
     // Check live file identity again after staging and acquiring the publication lock.
     observed: Vec<(PathBuf, Identity)>,
     source_task: Option<u64>,
+    /// The cache blob a hit restores from.
+    blob: Option<PathBuf>,
     staged: NamedTempFile,
     destination: PathBuf,
 }
@@ -52,9 +54,15 @@ fn file(path: &Path, observed: &mut Vec<(PathBuf, Identity)>) -> Result<File, Co
 
 /// The reusable identity is content based. The recording fence also binds a miss
 /// to one uninterrupted set of file identities and one live scene generation.
+///
+/// `gpu` keys what the GPU renderer contributed: the renderer that last ran this session's
+/// tasks, or the class of a session that has not rendered on one. It is part of the reuse key
+/// but not of the miss ticket, so a session's first GPU render may come between its probe and
+/// its record; the producer changes `fence` when a different renderer takes over.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Producer {
     content: String,
+    gpu: String,
     fence: String,
     #[serde(skip)]
     scene: Option<PathBuf>,
@@ -70,6 +78,7 @@ impl Producer {
     /// Only hashes cross the wire, never the environment or paths of linked assets.
     pub fn capture(
         context: &serde_json::Value,
+        gpu: &serde_json::Value,
         generation: u64,
         mut paths: Vec<PathBuf>,
     ) -> Result<Self, CommandError> {
@@ -95,6 +104,7 @@ impl Producer {
         }
         Ok(Self {
             content: hash((context, env, files)),
+            gpu: hash(gpu),
             fence: hash((generation, observed)),
             scene: None,
         })
@@ -109,8 +119,10 @@ impl Producer {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| invalid("The producer must identify its running session"))?;
         // Session identity belongs in the miss ticket, not the reusable content key.
-        Self::capture(&serde_json::Value::Null, 0, Vec::new()).map(|host| Self {
+        let none = serde_json::Value::Null;
+        Self::capture(&none, &none, 0, Vec::new()).map(|host| Self {
             content: hash((producer.content, host.content)),
+            gpu: producer.gpu,
             fence: hash((session, producer.fence, host.fence)),
             scene: info["filepath"]
                 .as_str()
@@ -236,6 +248,7 @@ fn file_hash(path: &Path, observed: &mut Vec<(PathBuf, Identity)>) -> Result<Str
         .to_string())
 }
 
+/// The reuse key, and the same key without the producer's GPU part for the miss ticket.
 fn key(
     state: &State,
     name: &str,
@@ -243,7 +256,7 @@ fn key(
     producer: &Producer,
     recipe: &str,
     observed: &mut Vec<(PathBuf, Identity)>,
-) -> Result<String, CommandError> {
+) -> Result<(String, String), CommandError> {
     let mut content = Vec::with_capacity(inputs.len());
     for (name, version) in inputs {
         let art = state.latest(name).expect("validated input");
@@ -274,28 +287,72 @@ fn key(
         content.push((name, digest));
     }
     // Preserve argument order: inputs may be concatenated or layered.
-    let encoded = serde_json::to_vec(&(
+    let base = hash((
         std::env::consts::OS,
         std::env::consts::ARCH,
         name,
         &producer.content,
         recipe,
         content,
-    ))
-    .expect("strings");
-    Ok(blake3::hash(&encoded).to_hex().to_string())
+    ));
+    Ok((hash((&base, &producer.gpu)), base))
 }
 
-/// A version with two different results under the same recipe is not reproducible.
+/// The latest recording of `key` whose task is not cancelled. A producer that is not bit
+/// reproducible (GPU sampling) records different outputs under one key: each was verified
+/// against the same inputs and producer, and the latest is what a rebuild produced last.
 fn lookup<'a>(state: &'a State, name: &str, key: &str) -> Option<&'a Artifact> {
-    let mut matches = state
+    state
         .artifacts
         .get(name)?
         .iter()
         .rev()
-        .filter(|v| !state.cancelled(v.task) && v.cache.as_ref().is_some_and(|c| c.key == key));
-    let latest = matches.next()?;
-    matches.all(|v| v.cache == latest.cache).then_some(latest)
+        .find(|v| !state.cancelled(v.task) && v.cache.as_ref().is_some_and(|c| c.key == key))
+}
+
+/// A restored file this put created, to take back when its version cannot be logged: a retry
+/// would otherwise find it and refuse to overwrite it.
+pub(super) struct Restored(PathBuf, Identity);
+
+impl Restored {
+    /// Remove the restored file, unless something replaced it since.
+    pub(super) fn undo(self) -> Result<(), CommandError> {
+        let Self(path, identity) = self;
+        let current = (path, identity);
+        if still_current(&current) {
+            fs::remove_file(&current.0).map_err(|e| io_error("cannot remove", &current.0, e))?;
+        }
+        Ok(())
+    }
+}
+
+/// Mark a blob as used now: eviction keeps the most recently used blobs. One evicted meanwhile
+/// has nothing to mark; the copy staged from it was already verified.
+fn touch(blob: &Path) -> io::Result<()> {
+    match File::options().write(true).open(blob) {
+        Ok(f) => f.set_modified(std::time::SystemTime::now()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// A restored file is the caller's, created as any new file is: mode 0666 less the umask.
+/// Cache blobs keep the staging default, owner-only.
+#[cfg(unix)]
+fn as_new_file(builder: &mut tempfile::Builder) {
+    use std::os::unix::fs::PermissionsExt;
+    builder.permissions(fs::Permissions::from_mode(0o666));
+}
+
+/// Windows files take their folder's access control either way.
+#[cfg(not(unix))]
+fn as_new_file(_: &mut tempfile::Builder) {}
+
+fn sync_parent(path: &Path) -> Result<(), CommandError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| invalid("a file path has no folder"))?;
+    crate::durable::sync_dir(dir).map_err(|e| io_error("cannot sync", dir, e))
 }
 
 impl Store {
@@ -318,8 +375,8 @@ impl Store {
         let (state, _) = self.state()?;
         let inputs = state.inputs(from)?;
         let mut observed = Vec::with_capacity(inputs.len() + 1);
-        let key = key(&state, name, &inputs, producer, recipe, &mut observed)?;
-        let ticket = hash((&key, &producer.fence, &inputs, &observed));
+        let (key, base) = key(&state, name, &inputs, producer, recipe, &mut observed)?;
+        let ticket = hash((&base, &producer.fence, &inputs, &observed));
         if record.is_some_and(|expected| expected != ticket) {
             return Err(invalid("recipe or inputs changed; check for reuse again"));
         }
@@ -364,8 +421,13 @@ impl Store {
         } else {
             &dir
         };
-        let mut staged =
-            NamedTempFile::new_in(parent).map_err(|e| io_error("cannot stage in", parent, e))?;
+        let mut builder = tempfile::Builder::new();
+        if hit {
+            as_new_file(&mut builder);
+        }
+        let mut staged = builder
+            .tempfile_in(parent)
+            .map_err(|e| io_error("cannot stage in", parent, e))?;
         let mut hash = blake3::Hasher::new();
         let mut buf = vec![0; 65536];
         let mut size = 0;
@@ -409,6 +471,7 @@ impl Store {
             hit,
             observed,
             source_task,
+            blob: hit.then_some(source),
         })))
     }
 }
@@ -420,7 +483,7 @@ impl Prepared {
         state: &State,
         inputs: &[(String, u64)],
         task: Option<u64>,
-    ) -> Result<super::CacheEntry, CommandError> {
+    ) -> Result<(super::CacheEntry, Option<Restored>), CommandError> {
         if !self.observed.iter().all(still_current)
             || self.inputs != inputs
             || state.cancelled(task)
@@ -434,30 +497,43 @@ impl Prepared {
             ));
         }
         let dst = &self.destination;
-        if self.hit {
-            if lookup(state, name, &self.entry.key).and_then(|a| a.cache.as_ref())
-                != Some(&self.entry)
-            {
-                return Err(invalid(
-                    "recipe now has conflicting outputs; publish with a distinct key",
-                ));
-            }
-            self.staged
-                .persist_noclobber(dst)
-                .map_err(|e| io_error("cannot restore", dst, e.error))?;
-        } else {
+        if !self.hit {
             self.staged
                 .persist(dst)
                 .map_err(|e| io_error("cannot cache", dst, e.error))?;
+            sync_parent(dst)?;
             prune(dst.parent().expect("store"), dst, LIMIT, MAX_BLOBS)
                 .map_err(|e| io_error("cannot prune", dst, e))?;
+            return Ok((self.entry, None));
         }
-        Ok(self.entry)
+        if lookup(state, name, &self.entry.key).and_then(|a| a.cache.as_ref()) != Some(&self.entry)
+        {
+            return Err(invalid(
+                "a newer output was recorded for this recipe; check for reuse again",
+            ));
+        }
+        if let Some(blob) = &self.blob {
+            touch(blob).map_err(|e| io_error("cannot mark as used", blob, e))?;
+        }
+        let restored = self
+            .staged
+            .persist_noclobber(dst)
+            .map_err(|e| io_error("cannot restore", dst, e.error))?;
+        let restored = Restored(
+            dst.clone(),
+            identity(&restored).map_err(|e| io_error("cannot inspect", dst, e))?,
+        );
+        if let Err(e) = sync_parent(dst) {
+            restored.undo()?;
+            return Err(e);
+        }
+        Ok((self.entry, Some(restored)))
     }
 }
 
-/// Keep the newest complete blobs, counting duplicate contents only once. Temporary
-/// files from concurrent publishers and anything else in the directory aren't blobs.
+/// Keep the most recently recorded or reused blobs (a hit marks its blob), counting duplicate
+/// contents only once. Temporary files from concurrent publishers and anything else in the
+/// directory aren't blobs.
 fn prune(dir: &Path, published: &Path, limit: u64, max: usize) -> io::Result<()> {
     let mut blobs = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -487,10 +563,179 @@ mod tests {
     fn producer(build: &str) -> Producer {
         Producer {
             content: build.into(),
+            gpu: "cpu session".into(),
             fence: "same generation".into(),
             scene: None,
         }
     }
+    fn on(gpu: &str) -> Producer {
+        Producer {
+            gpu: gpu.into(),
+            ..producer("build")
+        }
+    }
+
+    /// A store with one input `source` and a recipe put of `image` at `path`.
+    struct Fixture {
+        tmp: tempfile::TempDir,
+        store: Store,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = Store::new(tmp.path());
+            let input = tmp.path().join("material.json");
+            fs::write(&input, b"red").unwrap();
+            store
+                .put(
+                    &serde_json::json!({"as":"artist","name":"source","path":input}),
+                    None,
+                )
+                .unwrap();
+            Self { tmp, store }
+        }
+        fn path(&self, name: &str) -> PathBuf {
+            self.tmp.path().join(name)
+        }
+        fn image(&self, path: &Path) -> serde_json::Value {
+            serde_json::json!({"as":"worker","name":"image","path":path,"from":["source"],"recipe":"eevee/64"})
+        }
+        fn put(&self, args: &serde_json::Value, producer: &Producer) -> serde_json::Value {
+            self.store.put(args, Some(producer)).unwrap()
+        }
+        /// A probe at `path` that misses: the record key.
+        fn miss(&self, path: &Path, producer: &Producer) -> serde_json::Value {
+            let reply = self.put(&self.image(path), producer);
+            assert_eq!(reply["hit"], false, "{reply}");
+            reply["record"].clone()
+        }
+        /// Record `bytes` written at `path` under `ticket`.
+        fn record(
+            &self,
+            path: &Path,
+            bytes: &[u8],
+            ticket: &serde_json::Value,
+            producer: &Producer,
+        ) {
+            fs::write(path, bytes).unwrap();
+            let mut args = self.image(path);
+            args["record"] = ticket.clone();
+            self.put(&args, producer);
+        }
+        fn blob(&self, bytes: &[u8]) -> PathBuf {
+            self.store
+                .dir
+                .join("artifacts")
+                .join(blake3::hash(bytes).to_hex().as_str())
+        }
+    }
+
+    /// A session's first GPU render may come between its probe and its record: the record is
+    /// kept under the renderer that produced it, and only that renderer's probes reuse it.
+    #[test]
+    fn a_recipe_is_kept_under_the_renderer_that_produced_it() {
+        let f = Fixture::new();
+        let ticket = f.miss(&f.path("a.png"), &on("no gpu render yet"));
+        f.record(
+            &f.path("a.png"),
+            b"gpu",
+            &ticket,
+            &on("rtx 5090, driver 580"),
+        );
+        let probe = |name: &str, producer: &Producer| f.put(&f.image(&f.path(name)), producer);
+        assert_eq!(probe("b.png", &on("no gpu render yet"))["hit"], false);
+        assert_eq!(probe("c.png", &on("rtx 5090, driver 575"))["hit"], false);
+        assert_eq!(probe("d.png", &on("rtx 5090, driver 580"))["hit"], true);
+        assert_eq!(fs::read(f.path("d.png")).unwrap(), b"gpu");
+    }
+
+    /// A producer that is not bit-reproducible records two outputs under one key: the latest is
+    /// reused, instead of the key missing for good.
+    #[test]
+    fn the_latest_of_two_outputs_under_one_key_is_reused() {
+        let f = Fixture::new();
+        let gpu = on("gpu");
+        let ticket = f.miss(&f.path("a.png"), &gpu);
+        f.record(&f.path("a.png"), b"first", &ticket, &gpu);
+        f.record(&f.path("b.png"), b"second", &ticket, &gpu);
+        assert_eq!(f.put(&f.image(&f.path("c.png")), &gpu)["hit"], true);
+        assert_eq!(fs::read(f.path("c.png")).unwrap(), b"second");
+    }
+
+    /// A restore whose version cannot be logged is taken back, so a retry restores again instead
+    /// of refusing to overwrite the file the failed put left.
+    #[cfg(unix)]
+    #[test]
+    fn a_restore_that_cannot_be_logged_leaves_no_file() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root writes through the read-only log this test relies on
+        }
+        let f = Fixture::new();
+        let gpu = on("gpu");
+        let ticket = f.miss(&f.path("a.png"), &gpu);
+        f.record(&f.path("a.png"), b"pixels", &ticket, &gpu);
+        let log = f.store.log_path();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o444)).unwrap();
+        let target = f.path("b.png");
+        let failed = f.store.put(&f.image(&target), Some(&gpu));
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(!target.exists(), "the unlogged restore was left behind");
+        assert_eq!(f.put(&f.image(&target), &gpu)["hit"], true);
+        assert_eq!(fs::read(&target).unwrap(), b"pixels");
+    }
+
+    /// A restored file is created like any new file of the caller's: 0666 less the umask, not
+    /// the owner-only mode of the cache.
+    #[cfg(unix)]
+    #[test]
+    fn a_restored_file_has_a_new_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let gpu = on("gpu");
+        let ticket = f.miss(&f.path("a.png"), &gpu);
+        f.record(&f.path("a.png"), b"pixels", &ticket, &gpu);
+        f.put(&f.image(&f.path("b.png")), &gpu);
+        let plain = f.path("plain");
+        File::create(&plain).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&f.path("b.png")), mode(&plain));
+    }
+
+    /// Eviction keeps what is used: a reused blob outlives a newer one nobody reused.
+    #[test]
+    fn a_reused_blob_outlives_a_newer_unused_one() {
+        let f = Fixture::new();
+        let gpu = on("gpu");
+        let ticket = f.miss(&f.path("a.png"), &gpu);
+        f.record(&f.path("a.png"), b"reused", &ticket, &gpu);
+        let other = Producer {
+            content: "other scene".into(),
+            ..on("gpu")
+        };
+        let ticket = f.miss(&f.path("b.png"), &other);
+        f.record(&f.path("b.png"), b"unused", &ticket, &other);
+        let hour = |n: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(3600 * n);
+        let age = |bytes: &[u8], at| {
+            File::options()
+                .write(true)
+                .open(f.blob(bytes))
+                .unwrap()
+                .set_modified(at)
+                .unwrap()
+        };
+        age(b"reused", hour(1));
+        age(b"unused", hour(2));
+        assert_eq!(f.put(&f.image(&f.path("c.png")), &gpu)["hit"], true);
+        let newest = f.blob(b"newest");
+        fs::write(&newest, b"newest").unwrap();
+        prune(newest.parent().unwrap(), &newest, LIMIT, 2).unwrap();
+        assert!(f.blob(b"reused").exists(), "the reused blob was evicted");
+        assert!(!f.blob(b"unused").exists());
+    }
+
     #[test]
     fn eviction_is_by_bytes_and_count_and_ignores_unpublished_files() {
         let tmp = tempfile::tempdir().unwrap();

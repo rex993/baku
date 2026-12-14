@@ -715,12 +715,24 @@ impl Store {
             .map_err(|e| CommandError::new(ErrorCode::InternalError, e.to_string()))?;
         line.push('\n');
         let path = self.log_path();
+        // Durable before it is reported: a restore or a cache record is only kept once its
+        // version is on disk, the log's first line with its directory entry.
+        let created = !path
+            .try_exists()
+            .map_err(|e| io_error("cannot inspect", &path, e))?;
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut file| file.write_all(line.as_bytes()))
+            .and_then(|mut file| {
+                file.write_all(line.as_bytes())?;
+                file.sync_data()
+            })
             .map_err(|e| io_error("cannot write", &path, e))?;
+        if created {
+            crate::durable::sync_dir(&self.dir)
+                .map_err(|e| io_error("cannot sync", &self.dir, e))?;
+        }
         state.apply(&event);
         Ok((event, state))
     }
@@ -853,14 +865,20 @@ impl Store {
         } else {
             None
         };
-        let (event, state) = self.append(by, |state, _| {
+        let mut restored = None;
+        let appended = self.append(by, |state, _| {
             if let Some(task) = task {
                 state.task(task)?;
             }
             let inputs = state.inputs(&from)?;
-            let cache = prepared
-                .map(|p| p.publish(&name, state, &inputs, task))
-                .transpose()?;
+            let cache = match prepared {
+                Some(plan) => {
+                    let (entry, made) = plan.publish(&name, state, &inputs, task)?;
+                    restored = made;
+                    Some(entry)
+                }
+                None => None,
+            };
             Ok(What::Put {
                 version: state.latest(&name).map_or(1, |a| a.version + 1),
                 name: name.clone(),
@@ -869,7 +887,22 @@ impl Store {
                 task,
                 cache,
             })
-        })?;
+        });
+        let (event, state) = match appended {
+            Ok(appended) => appended,
+            // A restore whose version was not logged is taken back, so a retry can restore again.
+            Err(error) => {
+                if let Some(restored) = restored {
+                    restored.undo().map_err(|undo| {
+                        CommandError::new(
+                            error.code,
+                            format!("{}; {}", error.message, undo.message),
+                        )
+                    })?;
+                }
+                return Err(error);
+            }
+        };
         let What::Put {
             version, inputs, ..
         } = &event.what

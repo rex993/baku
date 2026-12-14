@@ -201,8 +201,8 @@ struct TempFile(PathBuf);
 
 impl TempFile {
     fn new(text: &str) -> Self {
-        let dir = ba_protocol::transport::test_root()
-            .join(format!("ba-tear-pbt-cli-{}", std::process::id()));
+        let dir =
+            ba_test_support::test_root().join(format!("ba-tear-pbt-cli-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join(format!("{}.json", FILES.fetch_add(1, Ordering::SeqCst)));
         std::fs::write(&path, text).expect("write params file");

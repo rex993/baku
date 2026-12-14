@@ -17,6 +17,7 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Strings that are not filesystem paths even though their name or description mentions one.
+/// Script fs paths are deliberately literal, relative to the confined root.
 /// The schema walk accepts these and nothing else outside [`PATH_PARAMS`].
 const NON_PATH: &[(&str, &str, &str)] = &[
     (
@@ -45,6 +46,12 @@ const NON_PATH: &[(&str, &str, &str)] = &[
         "an RNA struct/operator id, not a filesystem path",
     ),
     ("script.run", "code", "JavaScript source text, not a file"),
+    ("script.run", "post.log.path", "a confined script fs path"),
+    (
+        "config.set",
+        "file_rollback_max_bytes",
+        "a byte count (an integer), not a path",
+    ),
 ];
 
 /// Words that make a parameter name a path parameter.
@@ -328,6 +335,11 @@ fn dispatch_expands_home_for_every_path_parameter() {
         );
         assert_eq!(frame["path"], json!(probe.home("frames/frame.png")));
         assert!(probe.abs("frames/frame.png").is_file());
+        let compared = ok!(
+            "render.frame",
+            json!({"engine":"CYCLES", "samples":1, "reference":probe.tilde("frames/frame.png")})
+        );
+        assert_eq!(compared["reference"]["width"], 8);
 
         // render.contact_sheet: `path` plus every `images` shape, no render at all.
         for n in [1, 2] {
@@ -413,6 +425,12 @@ fn dispatch_expands_home_for_every_path_parameter() {
         fs::write(probe.abs("prog.js"), "return 42;").unwrap();
         let program = ok!("script.run", json!({"path": probe.tilde("prog.js")}));
         assert_eq!(program["result"], json!(42));
+        let take = ok!(
+            "script.run",
+            json!({"code":"return 42", "post":{"save":probe.tilde("copy.blend")}})
+        );
+        assert!(take["post"]["error"].is_null(), "{take}");
+        assert!(probe.abs("copy.blend").is_file());
         fs::create_dir_all(probe.abs("root")).unwrap();
         fs::write(probe.abs("root/a.txt"), "hello").unwrap();
         fs::write(probe.abs("root/kit.js"), "export const x = 7;").unwrap();
@@ -595,6 +613,11 @@ fn dispatch_resolves_blender_relative_paths_against_the_saved_file() {
             "// is the saved .blend's directory"
         );
         assert!(probe.abs("scene/frames/frame.png").is_file());
+        let compared = ok!(
+            "render.frame",
+            json!({"engine":"CYCLES", "samples":1, "reference":"//frames/frame.png"})
+        );
+        assert_eq!(compared["reference"]["width"], 8);
 
         // asset.library resolves // before the handler checks the file.
         let text = failed!("asset.library", json!({"path": "//lib/missing.blend"}));

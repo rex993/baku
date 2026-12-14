@@ -87,7 +87,10 @@ impl SupervisorError {
             {
                 ba_protocol::platform::RUNTIME_DIR_HINT
             }
-            Self::Io { .. } => "Check that the runtime directory exists and is writable.",
+            Self::Io { .. } if cfg!(windows) => {
+                "Check that the runtime directory exists and is writable."
+            }
+            Self::Io { .. } => "Check that the runtime directory exists and is writable (0700).",
             Self::RuntimeDir(_) => ba_protocol::platform::RUNTIME_DIR_HINT,
             Self::Remote(_) => "The daemon rejected the command; inspect the error details.",
             Self::DaemonNotFound { .. } => {
@@ -252,5 +255,25 @@ impl std::error::Error for SupervisorError {
 impl From<ErrorBody> for SupervisorError {
     fn from(body: ErrorBody) -> Self {
         Self::Remote(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The hint for a runtime folder it cannot use names the mode Unix needs; Windows has none.
+    #[test]
+    fn the_runtime_folder_hint_fits_the_platform() {
+        let error = SupervisorError::io(
+            "create the runtime folder",
+            io::Error::from(io::ErrorKind::NotFound),
+        );
+        assert_eq!(
+            error.hint().contains("(0700)"),
+            cfg!(unix),
+            "{}",
+            error.hint()
+        );
     }
 }

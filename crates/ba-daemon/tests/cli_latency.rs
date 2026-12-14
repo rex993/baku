@@ -267,9 +267,12 @@ fn a_panicking_test_stops_its_daemon() {
 
     let observed = Arc::new(AtomicU32::new(0));
     let slot = Arc::clone(&observed);
+    let runtime = Arc::new(std::sync::Mutex::new(None));
+    let runtime_slot = Arc::clone(&runtime);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let daemon = DaemonGuard::start("panic");
         slot.store(daemon.pid(), Ordering::SeqCst);
+        *runtime_slot.lock().unwrap() = Some(daemon.runtime_dir());
         panic!("forced panic: the guard must still stop the daemon");
     }));
     assert!(result.is_err(), "the closure must panic");
@@ -280,6 +283,21 @@ fn a_panicking_test_stops_its_daemon() {
         common::wait_for(Duration::from_secs(5), || common::process_gone(pid)),
         "ba-daemon {pid} survived a panicking test"
     );
+    // Gone, and with it the session's life lock: the next daemon for the session can start.
+    #[cfg(unix)]
+    {
+        let runtime = runtime
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("runtime dir recorded");
+        let lock = ba_supervisor::life_lock_path(&runtime, "lat-test");
+        assert!(
+            ba_supervisor::wait_gone(&lock, std::time::Instant::now() + Duration::from_secs(5)),
+            "{} is still held after its daemon {pid} exited",
+            lock.display()
+        );
+    }
 }
 
 /// Run `ba --session lat-test <args>` against the guard's daemon.

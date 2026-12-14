@@ -16,6 +16,7 @@
 
 use crate::client::Cancellation;
 use crate::jsonrpc::{INTERNAL_ERROR, INVALID_REQUEST, ProtocolError, error_response};
+use crate::result::MAX_REPLY_BYTES;
 use crate::server::{McpServer, ProgressSink};
 use crate::tools::{ToolIndex, ToolPolicy, policy};
 use ba_spec::schema::CommandPlane;
@@ -682,7 +683,27 @@ fn spawn_writer(
 }
 
 fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
-    let mut bytes = serde_json::to_vec(frame).unwrap_or_else(|error| {
+    let mut bytes = serialize(frame);
+    // The last line of defence for the client's frame limit: a reply that is still too large
+    // (a huge text result) is replaced, so the connection and the next call survive it.
+    if bytes.len() + 1 > MAX_REPLY_BYTES {
+        let Some(replacement) = crate::result::oversized_reply(frame, bytes.len()) else {
+            eprintln!(
+                "[baku-mcp] dropped a {}-byte notification over the {} MiB reply limit",
+                bytes.len(),
+                MAX_REPLY_BYTES >> 20
+            );
+            return Ok(());
+        };
+        bytes = serialize(&replacement);
+    }
+    bytes.push(b'\n');
+    output.write_all(&bytes)?;
+    output.flush()
+}
+
+fn serialize(frame: &Value) -> Vec<u8> {
+    serde_json::to_vec(frame).unwrap_or_else(|error| {
         serde_json::to_vec(&error_response(
             Value::Null,
             &ProtocolError::new(
@@ -691,10 +712,7 @@ fn write_frame(output: &mut impl Write, frame: &Value) -> io::Result<()> {
             ),
         ))
         .unwrap_or_default()
-    });
-    bytes.push(b'\n');
-    output.write_all(&bytes)?;
-    output.flush()
+    })
 }
 
 /// One frame read from the input.

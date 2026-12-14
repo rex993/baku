@@ -19,6 +19,7 @@ const over = D.libraries.load(LIB, {collections: ['Hero'], link: true, override:
 1. **Place it from points:** pick 4 or more world points you can see in the target (6 or more, not on one plane, to solve the lens too) and the pixels they show at, from the top left at render size:
    `await ba.camera.fit({points: [{world: [0, 0, 0], pixel: [256, 300]}, {object: 'Lamp', pixel: [80, 120]}, ...], solve: 'pose', apply: true})`
 2. **Sharpen from images:** render the current camera, then `await ba.camera.fit({reference: '/abs/target.png', render: '/abs/round.png', solve: 'pose', apply: true})`. It refines a camera that is already close; repeat render and fit.
-3. **Judge by the render:** `ba.render.frame({path, reference: '/abs/target.png'})` and its `result.reference` shift and edge distance. `camera.fit`'s `rms_px` says whether its solve converged (a fraction of a pixel) or not (several pixels), not whether the view matches.
+3. **Judge by the render:** `ba.render.frame({path, reference: '//target.png'})` measures the corrected view. `reference.guide.geometry` only reports an offset when matches span the frame. `to_ref.shift_px` moves content right/down; `cw_deg` is clockwise. `camera.fit`'s `rms_px` describes the solve, not whether the view matches.
+4. **Separate light from local changes:** compare `stats.mean_luma` with `guide.target_luma`. `to_ref.ev_approx` is an approximate exposure change, positive to brighten. `hotspot.crop_px` is `[x,y,width,height]` from the render's top left. `detail8` compares fine luma detail `[render,target]` at the coarser resolution. Check samples and texture before chasing a noisy residual with more lighting edits.
 
 `camera.project` does not trace mirrors.

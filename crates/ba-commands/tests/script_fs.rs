@@ -556,3 +556,51 @@ fn an_append_member_names_the_working_idiom() {
         let _ = fs::remove_dir_all(&root);
     });
 }
+
+/// A cancel reaches a run that spends its time in fs calls at the next call, and ends it like
+/// any other cancel: the program cannot catch it, and the error carries no fs hint.
+#[test]
+fn a_cancel_inside_fs_ends_the_run_uncaught_and_without_the_fs_hint() {
+    use ba_commands::handlers::jobs::{JobScope, with_job_scope};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    shared_engine(|eng| {
+        let mut s = Session::new(eng);
+        let root = temp_dir("cancel");
+        let started = root.join("started.txt");
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Cancel once the program is inside its fs loop, as job.cancel does from another thread.
+        let canceller = {
+            let (cancel, started) = (Arc::clone(&cancel), started.clone());
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            })
+        };
+        // fs used to throw a catchable error here, so this loop caught it and returned.
+        let code = "fs.write('started.txt', '1');
+            let caught = 0;
+            for (;;) {
+                try { fs.exists('missing.txt'); }
+                catch (e) { caught++; if (caught >= 100) return {caught, message: e.message}; }
+            }";
+        let scope = Arc::new(JobScope::new("fs-cancel", Arc::clone(&cancel), |_| {}));
+        let result = with_job_scope(scope, || {
+            s.call("script.run", json!({"code": code, "root": root}))
+        });
+        canceller.join().unwrap();
+        let error = result.expect_err("a cancelled run fails");
+        assert_eq!(
+            error.code,
+            ba_protocol::ErrorCode::JobCancelled,
+            "{error:?}"
+        );
+        assert_eq!(error.fix_hint, None, "a cancel is no fs mistake: {error:?}");
+        let _ = fs::remove_dir_all(&root);
+    });
+}

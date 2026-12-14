@@ -10,6 +10,9 @@ use crate::{CommandContext, HandlerRegistry};
 use ba_protocol::{BaConfig, CommandError, ErrorCode};
 use serde_json::Value;
 
+#[cfg(feature = "script")]
+mod post_files;
+
 /// The program's budget: timeout_ms, else config.default_timeout_ms. It bounds the run's own work,
 /// its wall time less what its commands wait for GPU admission.
 pub fn timeout_ms(params: &Value, config: &BaConfig) -> u64 {
@@ -124,18 +127,28 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
     // a step never queues a second job or interprets another program.
     let handlers = vm::handlers();
     let mut steps = Vec::new();
+    let mut blend = None;
+    let mut image = None;
+    let new_outputs = post.get("save").is_some() || post.get("log").is_some();
     for (key, command) in [
         ("inspect", "scene.inspect"),
+        ("save", "session.save"),
         ("preview", "render.frame"),
         ("checkpoint", "snapshot.save"),
     ] {
         let Some(value) = post.get(key) else {
             continue;
         };
-        let args = if key == "checkpoint" {
-            json!({"name": value})
-        } else {
-            value.clone()
+        let mut args = match key {
+            "save" => json!({"path": value, "copy": true}),
+            "checkpoint" if value.as_str().is_some_and(|name| name.trim().is_empty()) => {
+                return Err(CommandError::new(
+                    ErrorCode::ValidationError,
+                    "post.checkpoint: expected a non-blank snapshot name",
+                ));
+            }
+            "checkpoint" => json!({"name": value}),
+            _ => value.clone(),
         };
         if ba_spec::job_options::JOB_OPTION_KEYS
             .iter()
@@ -146,20 +159,59 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 format!("post.{key} runs in this call; drop background and job_name"),
             ));
         }
+        let at_step = |mut e: CommandError| {
+            e.message = format!("post.{key}: {}", e.message);
+            e
+        };
+        let output = if new_outputs && matches!(key, "save" | "preview") {
+            // Pin // before the program can switch files. A standalone preview still
+            // uses render.frame's ordinary path and overwrite behaviour.
+            if key == "preview" {
+                crate::expand_path_params(command, &mut args, &ctx.engine.file_path())
+                    .map_err(at_step)?;
+                // One new view per checkpoint. Measure the full image.
+                if blend.is_some() && args.get("attach").is_none() {
+                    args["attach"] = json!("small");
+                }
+            }
+            let output = post_files::Output::prepare(
+                key,
+                &mut args,
+                blend.as_deref(),
+                params,
+                &ctx.state.scratch_dir,
+            )
+            .map_err(at_step)?;
+            if key == "save" {
+                blend = Some(output.path.clone());
+            } else {
+                image = Some(output.path.clone());
+            }
+            Some(output)
+        } else {
+            None
+        };
         let admitted = handlers
             .admit(command, &args, ctx.registry)
-            .map_err(|mut e| {
-                e.message = format!("post.{key}: {}", e.message);
-                e
-            })?;
-        steps.push((key, admitted));
+            .map_err(at_step)?;
+        steps.push((key, admitted, output));
     }
+    let log = post_files::Log::prepare(ctx, params, blend.as_deref(), image.as_deref()).map_err(
+        |mut e| {
+            e.message = format!("post.log: {}", e.message);
+            e
+        },
+    )?;
 
     let budget = Duration::from_millis(timeout_ms(params, ctx.config));
     let start = Instant::now();
     // vm::run has committed the scene and produced the result (including any spill file).
     // A failed preview can be retried without repeating the edit.
     let mut out = vm::run(ctx, params)?;
+    let compact_take = blend.is_some() && params["detail"] != true;
+    if compact_take {
+        compact_edit(&mut out);
+    }
     let waited =
         Duration::from_secs_f64(out["summary"]["gpu_wait_ms"].as_f64().unwrap_or_default() / 1000.);
     // The executor's RendererWait updates this same thread-local meter during
@@ -177,12 +229,11 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         MAX_RESULT_BYTES.saturating_sub(program_bytes as usize)
     };
     let mut receipt = json!({});
+    let mut completed = Vec::new();
+    let mut trials_omitted = 0;
     let mut last = "post";
-    for (key, request) in steps {
-        last = key;
-        let step_start = Instant::now();
-        let queued = meter.total();
-        let result = if jobs::is_cancelled() {
+    let before_step = || {
+        if jobs::is_cancelled() {
             Err(CommandError::new(
                 ErrorCode::JobCancelled,
                 "Post step cancelled",
@@ -193,13 +244,39 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 "Script budget spent before post step",
             ))
         } else {
-            gpu::with_admission_wait(Arc::clone(&meter), || {
-                handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
-            })
-        };
+            Ok(())
+        }
+    };
+    for (key, request, output) in steps {
+        last = key;
+        let step_start = Instant::now();
+        let queued = meter.total();
+        let result = before_step().and_then(|()| {
+            let mut run = || {
+                let value = gpu::with_admission_wait(Arc::clone(&meter), || {
+                    handlers.run(&request, ctx.engine, ctx.state, ctx.config, ctx.registry)
+                })?;
+                if key == "preview" && new_outputs {
+                    post_files::keep_review(ctx.state, &value);
+                }
+                Ok(value)
+            };
+            match output {
+                Some(output) => output.publish(|_| run()),
+                None => run(),
+            }
+        });
         match result {
             Ok(mut value) => {
-                if key == "preview" {
+                completed.push(key);
+                // Select one attachment, but keep all paths in call order.
+                if key == "preview" && compact_take && value["preview"]["path"].is_string() {
+                    trials_omitted = omit_trial_attachments(&mut out);
+                    if trials_omitted > 0 {
+                        value["trials_omitted"] = json!(trials_omitted);
+                    }
+                }
+                if matches!(key, "save" | "preview") {
                     for (list, path) in [
                         ("previews", &value["preview"]["path"]),
                         ("files", &value["path"]),
@@ -209,12 +286,36 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                                 out[list] = json!([]);
                             }
                             if let Some(paths) = out[list].as_array_mut()
-                                && (list != "files" || paths.len() < MAX_FILES)
+                                && (list != "files" || paths.len() < MAX_FILES || new_outputs)
                                 && !paths.contains(path)
                             {
                                 paths.push(path.clone());
                             }
                         }
+                    }
+                }
+                if key == "preview" && compact_take {
+                    if let Some(reference) =
+                        value.get_mut("reference").and_then(Value::as_object_mut)
+                        && reference.contains_key("guide")
+                    {
+                        reference.retain(|key, _| key == "guide");
+                    }
+                    if let Some(stats) = value.get_mut("stats").and_then(Value::as_object_mut) {
+                        stats.retain(|key, _| {
+                            matches!(
+                                key.as_str(),
+                                "width" | "height" | "mean_luma" | "clipped_pct" | "is_blank"
+                            )
+                        });
+                        crate::compact::drop_unset(stats, &["is_blank"]);
+                    }
+                    super::scene::round_json_value(&mut value["stats"]);
+                    if let Some(fields) = value.as_object_mut() {
+                        crate::compact::drop_unset(
+                            fields,
+                            &["warnings", "first_render_in_session"],
+                        );
                     }
                 }
                 // Keep the facts needed to evaluate this edit. The image and output paths
@@ -229,10 +330,14 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                                 k.as_str(),
                                 "frame"
                                     | "camera"
+                                    | "samples"
                                     | "bytes"
                                     | "stats"
                                     | "reference"
                                     | "warnings"
+                                    | "problems"
+                                    | "trials_omitted"
+                                    | "elapsed_ms"
                                     | "render_ms"
                                     | "gpu_wait_ms"
                                     | "first_render_in_session"
@@ -250,6 +355,7 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
                 }
                 receipt["error"] = json!({"code":ErrorCode::ScriptError,
                     "message":"Post result exceeds max_result_mb; the edit and completed steps stand.",
+                    "details":{"completed":completed},
                     "fix_hint":"Request less detail or raise max_result_mb."});
             }
             Err(e) => receipt["error"] = json!(e.to_body()),
@@ -259,21 +365,35 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
         receipt["error"]["gpu_wait_ms"] = json!((meter.total() - queued).as_secs_f64() * 1000.);
         break;
     }
+    // A successful log row is the final publication. Budget its acknowledgement
+    // now, but append only after any receipt spill has itself succeeded.
     let bytes = receipt.to_string();
-    if bytes.len() > inline {
+    let mut size = bytes.len();
+    let log = log.filter(|_| receipt.get("error").is_none()).map(|log| {
+        last = "log";
+        let confirmation = log.receipt();
+        size +=
+            "\"log\":".len() + confirmation.to_string().len() + usize::from(!completed.is_empty());
+        (log, confirmation)
+    });
+    if (size > inline && (!completed.is_empty() || receipt.get("error").is_some()))
+        || size as u64 > remaining
+    {
         let path = ctx
             .state
             .scratch_dir
             .join(format!("script-post-{}.json", ctx.state.command_count));
         // A large error diagnostic is also subject to the cap. Return a bounded
         // status even when the program alone exhausted the budget.
-        if bytes.len() as u64 > remaining {
+        if size as u64 > remaining {
             receipt = json!({"error":{"code":ErrorCode::ScriptError,"failed":last,
-                "message":"Post result exceeds max_result_mb; the edit stands.",
+                "message":"Post result exceeds max_result_mb; the edit and completed steps stand.",
+                "details":{"completed":completed},
                 "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
         } else if let Err(err) = std::fs::write(&path, &bytes) {
             receipt = json!({"error":{"code":ErrorCode::InternalError,"failed":last,
                 "message":format!("Cannot write post result: {err}; the edit stands."),
+                "details":{"completed":completed},
                 "elapsed_ms":start.elapsed().as_secs_f64()*1000., "gpu_wait_ms":meter.total().as_secs_f64()*1000.}});
         } else {
             let mut file = json!({"result_file":path,"result_bytes":bytes.len()});
@@ -285,8 +405,103 @@ pub fn handle_run(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value,
             receipt = file;
         }
     }
+    if let Some((log, confirmation)) = log
+        && receipt.get("error").is_none()
+    {
+        let step_start = Instant::now();
+        match before_step().and_then(|()| log.append()) {
+            Ok(()) => receipt["log"] = confirmation,
+            Err(e) => {
+                receipt["error"] = json!(e.to_body());
+                receipt["error"]["failed"] = json!("log");
+                receipt["error"]["elapsed_ms"] = json!(step_start.elapsed().as_secs_f64() * 1000.);
+                receipt["error"]["gpu_wait_ms"] = json!(0);
+            }
+        }
+    }
+    // Attachment selection must survive a receipt spill or a later log error.
+    if trials_omitted != 0 && receipt["preview"].is_null() {
+        receipt["preview"]["trials_omitted"] = json!(trials_omitted);
+    }
+    if completed.contains(&"save") && receipt.get("error").is_some() {
+        let error = &mut receipt["error"];
+        if error["details"].is_object() || error["details"].is_null() {
+            error["details"]["completed"] = json!(completed);
+        }
+        let hint = error["fix_hint"].as_str().unwrap_or_default();
+        let next = "The copy is saved. Retry only missing steps; use a new name for another save.";
+        error["fix_hint"] = json!(format!("{hint} {next}").trim_start());
+    }
     out["post"] = receipt;
     Ok(out)
+}
+
+/// Preserve the full list for CLI, MCP and job.wait, even past the cap on `files`.
+#[cfg(feature = "script")]
+fn omit_trial_attachments(out: &mut Value) -> usize {
+    use serde_json::json;
+
+    let Some(trials) = out["previews"].as_array().filter(|a| !a.is_empty()) else {
+        return 0;
+    };
+    let count = trials.len();
+    const MAX_NAMED: usize = 5;
+    let names = trials
+        .iter()
+        .take(MAX_NAMED)
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if count > MAX_NAMED {
+        format!(", +{} more in previews", count - MAX_NAMED)
+    } else {
+        String::new()
+    };
+    let warning = format!(
+        "Trial previews not attached ({count}): {names}{more}. Read the files or use detail:true to include trials."
+    );
+    if let Some(warnings) = out["warnings"].as_array_mut() {
+        warnings.push(json!(warning));
+    } else {
+        out["warnings"] = json!([warning]);
+    }
+    count
+}
+
+/// A take already reports its files, image and guide. Keep actual changes
+/// and actionable issues without repeating zero counters or advisory prose.
+#[cfg(feature = "script")]
+fn compact_edit(out: &mut Value) {
+    if let Some(changed) = out.get_mut("changed").and_then(Value::as_object_mut) {
+        let counts = |v: &mut Value| {
+            if let Some(row) = v.as_object_mut() {
+                row.retain(|_, v| v.as_u64() != Some(0));
+            }
+        };
+        for (key, value) in &mut *changed {
+            if key == "datablocks" {
+                if let Some(kinds) = value.as_object_mut() {
+                    kinds.values_mut().for_each(counts);
+                }
+            } else {
+                counts(value);
+            }
+        }
+        crate::compact::drop_unset(changed, &["objects", "materials", "datablocks"]);
+    }
+    if let Some(top) = out
+        .pointer_mut("/problems/top")
+        .and_then(Value::as_array_mut)
+    {
+        for issue in top {
+            if issue["severity"] == "info"
+                && issue.get("fix_hint").is_none()
+                && let Some(fields) = issue.as_object_mut()
+            {
+                fields.remove("message");
+            }
+        }
+    }
 }
 
 /// A nested render must use the script’s live handle table.
@@ -1004,6 +1219,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         /// The run's last call that replaced the file (session.open, session.reset,
         /// snapshot.restore) and what it loaded: a rollback undoes it.
         replaced: Option<Value>,
+        /// The atomic run's restore point for the files it writes (crate::file_rollback).
+        file_point: Option<u64>,
         /// The bpy.app members an atomic run wrote, each with its value (JSON) before the run's
         /// first write to it: process state the pre-run file does not hold, which a rollback
         /// writes back.
@@ -1239,6 +1456,13 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         .unwrap_or(Ok(()))
     }
 
+    /// A save keeps the rollback image (a failed run restores the scene) but is not itself a
+    /// write the journal must fence: HandlerRegistry::run keeps the base only for a save that
+    /// changes nothing a render reads (mirror::save_keeps_base), and fences any other.
+    fn prepare_save() -> Result<(), CommandError> {
+        with_run(materialize).unwrap_or(Ok(()))
+    }
+
     /// After the program: on success the digest is added; on failure the scene is rolled back
     /// (atomic) or what was kept is reported.
     fn after_run(
@@ -1267,6 +1491,18 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         });
         let result = match result {
             Err(mut error) => {
+                // The files the run wrote, before the scene: the reopened scene reads them as
+                // they were.
+                let files = match run.file_point {
+                    // Files made by the run go; a state that cannot be kept for a later snapshot is
+                    // reported, never a reason to leave the run's writes in place.
+                    Some(point) if run.atomic => ctx
+                        .state
+                        .plan_files(point, ctx.config.file_rollback_max_bytes, true, false)
+                        .map(|plan| ctx.state.apply_files(plan))
+                        .unwrap_or_default(),
+                    _ => Default::default(),
+                };
                 let mut rolled = false;
                 if run.atomic && (run.prerun.is_some() || run.location.is_some()) {
                     // The staged value was never published; there is no file to reopen.
@@ -1329,6 +1565,14 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                         let _ = app::set(&name, &before);
                     }
                 }
+                if !files.is_empty() {
+                    // Images showing a restored file show it again, scene rolled back or not, and
+                    // the next render takes the restored file as the input it reads.
+                    let changed = files.changed_paths();
+                    crate::file_rollback::reload_images(&changed);
+                    crate::file_rollback::rebase_inputs(&mut ctx.state.inputs, &changed);
+                    error.details.get_or_insert_with(|| json!({}))["files"] = files.to_json();
+                }
                 // Kept changes (atomic: false, or a rollback that failed): say what they were.
                 if !rolled && run.touched {
                     let changed = describe_changes(ctx, run);
@@ -1341,6 +1585,8 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         if let Some(path) = &run.prerun {
             let _ = std::fs::remove_file(path);
         }
+        ctx.state.file_run = None;
+        ctx.state.forget_files();
         result
     }
 
@@ -1595,16 +1841,22 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             spent: AtomicBool::new(false),
         });
         rna::begin().map_err(crate::handlers::scene::shim_err)?;
+        let atomic = params
+            .get("atomic")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        // An atomic run is a restore point for the files it writes; a run that writes none does
+        // nothing more than note the journal's position.
+        let file_point = atomic.then(|| ctx.state.files.next_seq());
+        ctx.state.file_run = file_point;
         // The program runs on this thread, Blender's, so every RNA access is a direct call; its
         // host functions reach ctx through ACTIVE while it runs.
         let mut active = Active {
             ctx: (ctx as *mut CommandContext<'_>).cast(),
             stats: Stats::default(),
             run: RunState {
-                atomic: params
-                    .get("atomic")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
+                atomic,
+                file_point,
                 ..RunState::default()
             },
             program_line: shape.program_line,
@@ -1662,12 +1914,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         };
         // Still inside the RNA table: a restore re-checks the program's handles.
         let result = after_run(ctx, &mut run, result);
-        // No successful exit may strand an unsealed write on an acknowledged base.
-        if result.is_err()
-            || !run.saved.is_empty()
-            || run.since_checkpoint
-            || !run.mirrored.is_empty()
-        {
+        // No successful exit may strand an unsealed write on an acknowledged base. A failed run
+        // restored the pre-run scene, which no base describes. A save alone is not a write.
+        if result.is_err() || run.since_checkpoint || !run.mirrored.is_empty() {
             ctx.state.mirror.invalidate();
         }
         if rna::end() {
@@ -2523,7 +2772,15 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     .is_none_or(|spec| spec.writes_scene(&params));
                 Ok(writes)
             })
-            .map(|ready| ready.and_then(prepare))
+            .map(|ready| {
+                ready.and_then(|writes| {
+                    if cmd == "session.save" {
+                        prepare_save()
+                    } else {
+                        prepare(writes)
+                    }
+                })
+            })
             .and_then(|ready| {
                 if ready.is_ok()
                     && crate::render_executor::enabled()
@@ -3019,8 +3276,9 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
         ) -> Result<String, HostValue> {
             // The VM cannot suspend a synchronous host call. A tight fs.exists
             // loop can spend nearly all its time in the filesystem on Windows.
+            // Cancellation ends the run as at any other call: uncatchable, with no fs hint.
             if crate::handlers::jobs::is_cancelled() {
-                return Err(report(op, cancelled()));
+                return Err(HostValue::Interrupt);
             }
             text(args, 0)
                 .or(default.map(String::from))
@@ -3045,9 +3303,38 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
                     ),
                 ));
             };
-            let full = write_roots
-                .write(&path, &body)
-                .map_err(|m| thrown("write", m))?;
+            // A file write is tracked for rollback: its previous state is kept first when a
+            // restore point needs it, and a state an atomic run cannot keep refuses the write.
+            let mut refused = false;
+            let mut tracked = None;
+            let result = write_roots.write(&path, &body, &mut |full| match with_session(|ctx, _| {
+                let cap = ctx.config.file_rollback_max_bytes;
+                ctx.state.before_file_write(full, cap)
+            }) {
+                Some(Err(error)) => {
+                    refused = true;
+                    Err(error)
+                }
+                Some(Ok(Some(key))) => {
+                    tracked = Some(key);
+                    Ok(())
+                }
+                _ => Ok(()),
+            });
+            if let Some(full) = &tracked {
+                with_session(|ctx, _| ctx.state.after_file_write(full));
+            }
+            let full = match result {
+                Ok(full) => full,
+                // The refusal's own hint says what to do.
+                Err(error) if refused => {
+                    with_session(|_, stats| {
+                        stats.last_error = Some((error.message.clone(), error.clone()));
+                    });
+                    return Err(error_value("fs.write", &error));
+                }
+                Err(error) => return Err(report("write", error)),
+            };
             let full = full.to_string_lossy().into_owned();
             let mut list = written.lock().unwrap_or_else(|e| e.into_inner());
             if !list.contains(&full) {
@@ -3069,7 +3356,7 @@ export default Object.freeze({ data: __D, context: __C, ops: __ops, path: __path
             exists_roots
                 .exists(&path)
                 .map(|b| HostValue::from_json(&json!(b)))
-                .map_err(|m| thrown("exists", m))
+                .map_err(|e| report("exists", e))
         });
         let stat = HostFunction::new(move |args, _| {
             let path = path_arg("stat", &args, None)?;

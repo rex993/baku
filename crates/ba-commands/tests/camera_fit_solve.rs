@@ -316,6 +316,46 @@ fn reference_solve_moves_the_camera_to_the_reference_view() {
     });
 }
 
+/// Use the last render with the current camera, then inspect the actual
+/// correction. A low solver RMS alone is not a passing image check.
+#[test]
+fn an_image_guided_edit_closes_the_loop_in_one_call() {
+    shared_engine(|eng| {
+        let mut s = cpu_session(eng, "teartest-fit-checkpoint");
+        s.script(ROOM);
+        let work = s.state.scratch_dir.join("shot");
+        s.ok("render.frame", json!({"path":work.join("target.png")}));
+        s.script("C.scene.camera.location.x += 0.15;");
+        s.ok("session.save", json!({"path":work.join("start.blend")}));
+        let view = s.ok(
+            "render.frame",
+            json!({"path":"//start.png","reference":"//target.png"}),
+        );
+        let before = &view["reference"]["guide"];
+        assert_eq!(before["geometry"], "offset", "{before}");
+        let run = s.ok("script.run", json!({
+            "code":"return (await ba.camera.fit({reference:'//target.png',render:'//start.png',apply:true})).rms_px;",
+            "root":"//",
+            "post":{"save":"//take.blend","preview":{"reference":"//target.png"},
+                    "log":{"path":"takes.jsonl","entry":{"reason":"correct horizontal drift"}}}
+        }));
+        assert!(run["post"].get("error").is_none(), "{run}");
+        assert_eq!(run["summary"]["calls"], 1);
+        let after = &run["post"]["preview"]["reference"]["guide"];
+        assert!(
+            after["mae8"].as_f64().unwrap() < before["mae8"].as_f64().unwrap(),
+            "{before} -> {after}"
+        );
+        assert_eq!(run["previews"].as_array().unwrap().len(), 1);
+        s.ok("session.open", json!({"path":work.join("take.blend")}));
+        let replay = s.ok(
+            "render.frame",
+            json!({"path":"//replay.png","reference":"//target.png","attach":"none"}),
+        );
+        assert_eq!(*after, replay["reference"]["guide"]);
+    });
+}
+
 /// A reference without texture has nothing to match: refused with that reason.
 #[test]
 fn reference_without_texture_is_refused() {

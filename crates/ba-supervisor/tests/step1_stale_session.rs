@@ -161,7 +161,7 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(tag: &str) -> Self {
-        let path = transport::test_root().join(format!(
+        let path = ba_test_support::test_root().join(format!(
             "ba-step1-stale-{tag}-{}-{}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)

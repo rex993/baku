@@ -290,8 +290,11 @@ pub fn save(
             bytes,
             objects,
             id_digest,
+            file_seq: state.files.next_seq(),
         },
     );
+    // A snapshot replaced under its name may have been the oldest restore point for files.
+    state.forget_files();
     if !state.snapshot_order.contains(&name) {
         state.snapshot_order.push(name.clone());
     }
@@ -320,10 +323,11 @@ fn restore_to(
     engine: &BlenderEngine,
     state: &mut SessionState,
     name: &str,
+    file_cap: u64,
 ) -> Result<Value, CommandError> {
-    let (path, exists) = {
+    let (path, exists, file_seq) = {
         let meta = require_snapshot(state, name)?;
-        (meta.path.clone(), meta.path.is_file())
+        (meta.path.clone(), meta.path.is_file(), meta.file_seq)
     };
     if !exists {
         return Err(CommandError::new(
@@ -336,6 +340,11 @@ fn restore_to(
 
     // The .blend the session has open, not the snapshot copy it opens to restore the scene.
     let prev_fp = engine.file_path();
+    // The files Baku wrote since the snapshot: decided (and their current bytes kept, refusing
+    // inside an atomic run when they cannot be) before anything changes; written back only once
+    // the snapshot opened. New files stay: a restore is a scene undo, not a delete.
+    let refuse = state.file_run.is_some();
+    let plan = state.plan_files(file_seq, file_cap, false, refuse)?;
 
     let t0 = Instant::now();
     let objects = engine.file_open_copy(&path).map_err(|e| {
@@ -348,18 +357,27 @@ fn restore_to(
 
     state.current_snapshot = Some(name.to_string());
     state.dirty = false;
+    let files = state.apply_files(plan);
+    let changed = files.changed_paths();
+    crate::file_rollback::reload_images(&changed);
+    crate::file_rollback::rebase_inputs(&mut state.inputs, &changed);
 
-    Ok(json!({
+    let mut out = json!({
         "name": name,
         "object_count": objects,
         "elapsed_ms": (restore_ms * 100.0).round() / 100.0,
-    }))
+    });
+    if !files.is_empty() {
+        out["files"] = files.to_json();
+    }
+    Ok(out)
 }
 
 pub fn restore(
     engine: &BlenderEngine,
     state: &mut SessionState,
     params: &Value,
+    file_cap: u64,
 ) -> Result<Value, CommandError> {
     let name_param = params
         .get("name")
@@ -391,7 +409,7 @@ pub fn restore(
         })?
     };
 
-    restore_to(engine, state, &target)
+    restore_to(engine, state, &target, file_cap)
 }
 
 /// Rows session.info reports: every snapshot in creation order.
@@ -580,7 +598,12 @@ fn handle_save(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, Co
 }
 
 fn handle_restore(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {
-    restore(ctx.engine, ctx.state, params)
+    restore(
+        ctx.engine,
+        ctx.state,
+        params,
+        ctx.config.file_rollback_max_bytes,
+    )
 }
 
 fn handle_diff(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Value, CommandError> {

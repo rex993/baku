@@ -4,7 +4,9 @@
 //! too) leading out are refused, as for imports, and so are the Windows forms that are no file
 //! under the base at all: a device name and an NTFS alternate data stream. Text only (UTF-8),
 //! each file at most config.script_max_source_bytes; writes go to a temporary file renamed over
-//! the target.
+//! the target, through a symbolic link to its target, and in place into a file with more than one
+//! name (hard links), so every name sees the text: that write is staged beside the file but not
+//! atomic, the final copy into it can be interrupted.
 //!
 //! Names are names: [`Roots::list`], [`Roots::exists`] and [`Roots::stat`] see every file, a
 //! .blend included; only reading and writing are text, and the read error says so and names
@@ -162,26 +164,52 @@ impl Roots {
     }
 
     /// Write text atomically (a temporary file renamed over the target), creating parent
-    /// directories. Returns the file's absolute path.
-    pub fn write(&self, path: &str, text: &str) -> Result<PathBuf, String> {
+    /// directories. `before` sees the target once it is resolved and confined, before anything
+    /// is created; its error refuses the write. Returns the file's absolute path.
+    pub fn write(
+        &self,
+        path: &str,
+        text: &str,
+        before: &mut dyn FnMut(&Path) -> Result<(), CommandError>,
+    ) -> Result<PathBuf, CommandError> {
         if text.len() as u64 > self.max_bytes {
-            return Err(format!(
+            return Err(invalid(format!(
                 "fs.write '{path}': {} bytes, over config.script_max_source_bytes ({})",
                 text.len(),
                 self.max_bytes
-            ));
+            )));
         }
-        let full = self.resolve("write", path, true)?;
+        let full = self.resolve("write", path, true).map_err(invalid)?;
+        // Through a symbolic link, the write goes to its target (inside the root too): the link
+        // itself is never replaced.
+        let full = crate::file_rollback::resolve_link(&full)
+            .map_err(|e| invalid(format!("fs.write '{path}': {e}")))?;
         if full.is_dir() {
-            return Err(format!("fs.write '{path}' is a directory"));
+            return Err(invalid(format!("fs.write '{path}' is a directory")));
         }
+        let root = self.root.as_ref().expect("resolve checked the root");
+        confined("write", path, root, &full, true).map_err(invalid)?;
+        before(&full)?;
         let dir = full
             .parent()
-            .ok_or_else(|| format!("fs.write '{path}': no file name"))?;
-        std::fs::create_dir_all(dir).map_err(|e| format!("fs.write '{path}': {e}"))?;
+            .ok_or_else(|| invalid(format!("fs.write '{path}': no file name")))?;
+        std::fs::create_dir_all(dir).map_err(|e| io_error("write", path, e))?;
         // A directory created through a symlink would have escaped: check again.
-        let root = self.root.as_ref().expect("resolve checked the root");
-        confined("write", path, root, &full, true)?;
+        confined("write", path, root, &full, true).map_err(invalid)?;
+        // A file with more than one name (hard links) is written in place, so every name sees the
+        // text; a rename over this name would leave the others as they were. Not atomic: the text
+        // is staged beside it first, so only the final copy into the file can be interrupted.
+        if crate::file_rollback::in_place(&full) {
+            crate::file_rollback::copy_in_place(&full, &mut text.as_bytes()).map_err(
+                |(e, staged)| {
+                    if let Some(staged) = staged {
+                        let _ = std::fs::remove_file(staged);
+                    }
+                    invalid(format!("fs.write '{path}': {e}"))
+                },
+            )?;
+            return Ok(full);
+        }
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let name = full.file_name().and_then(|n| n.to_str()).unwrap_or("file");
         let tmp = dir.join(format!(
@@ -192,8 +220,10 @@ impl Roots {
         let written = std::fs::write(&tmp, text)
             .and_then(|()| ba_protocol::platform::replace_file(&tmp, &full));
         if let Err(e) = written {
+            // The write's own error is the one to report; a temporary file that is already
+            // gone needs no removal.
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("fs.write '{path}': {e}"));
+            return Err(io_error("write", path, e));
         }
         Ok(full)
     }
@@ -217,8 +247,11 @@ impl Roots {
         Ok(names)
     }
 
-    pub fn exists(&self, path: &str) -> Result<bool, String> {
-        Ok(self.resolve("exists", path, false)?.exists())
+    pub fn exists(&self, path: &str) -> Result<bool, CommandError> {
+        Ok(self
+            .resolve("exists", path, false)
+            .map_err(invalid)?
+            .exists())
     }
 
     /// What a path is, for any file (a .blend included): its absolute path, kind ("file" or
@@ -242,7 +275,7 @@ impl Roots {
 
 /// `path` with its existing leading part canonicalised, so a path through a symlinked
 /// directory (/tmp -> /private/tmp) still matches a canonical base.
-fn resolved_prefix(path: &Path) -> PathBuf {
+pub(super) fn resolved_prefix(path: &Path) -> PathBuf {
     let mut rest: Vec<std::ffi::OsString> = Vec::new();
     let mut current = path;
     loop {
@@ -322,15 +355,18 @@ mod tests {
             max_bytes: 1024,
         };
         for name in ["NUL", "con.txt", "COM1", "aux.log"] {
-            let err = roots.write(name, "x").expect_err(name);
-            assert!(err.contains("device"), "{name}: {err}");
+            let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
+            assert!(err.message.contains("device"), "{name}: {err:?}");
         }
         for name in ["notes.txt:stream", "x.txt:"] {
-            let err = roots.write(name, "x").expect_err(name);
-            assert!(err.contains("alternate data stream"), "{name}: {err}");
+            let err = roots.write(name, "x", &mut |_| Ok(())).expect_err(name);
+            assert!(
+                err.message.contains("alternate data stream"),
+                "{name}: {err:?}"
+            );
         }
         // A real file still reads and writes.
-        roots.write("notes.txt", "text").unwrap();
+        roots.write("notes.txt", "text", &mut |_| Ok(())).unwrap();
         assert_eq!(roots.read("notes.txt").unwrap(), "text");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -358,14 +394,14 @@ mod tests {
             .expect_err("outside");
         assert!(err.message.contains("outside the root"), "{err:?}");
         let err = roots
-            .write(r"D:\outside.txt", "x")
+            .write(r"D:\outside.txt", "x", &mut |_| Ok(()))
             .expect_err("another drive");
-        assert!(err.contains("outside the root"), "{err}");
+        assert!(err.message.contains("outside the root"), "{err:?}");
         // A drive-relative path is not the relative path it looks like.
         let err = roots
-            .write("C:relative.txt", "x")
+            .write("C:relative.txt", "x", &mut |_| Ok(()))
             .expect_err("drive-relative");
-        assert!(err.contains("leaves the root"), "{err}");
+        assert!(err.message.contains("leaves the root"), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&elsewhere);
     }

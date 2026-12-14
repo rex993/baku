@@ -50,6 +50,7 @@ fn error_catalog_lists_every_error_code() {
         "SERVER_BUSY",
         "SESSION_RESTORE_FAILED",
         "OUTCOME_UNKNOWN",
+        ba_mcp::result::CODE_REPLY_TOO_LARGE,
     ]);
     assert_eq!(unique, expected);
     for entry in entries {

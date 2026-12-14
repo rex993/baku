@@ -9,7 +9,8 @@ Agents write [Psychoscript](https://github.com/anomalyco/psychoscript). Blender 
 
 No add-on, no arbitrary Python: agents get a confined language, exact rollback and snapshots in a headless Blender that stays warm.
 
-Runs on Linux x86_64 and macOS on Apple silicon. For Windows x64, see the [source build](tools/windows.md).
+Runs on Linux x86_64 and macOS on Apple silicon. Source builds are also available for
+[Windows x64](tools/windows.md) and [Linux ARM64](tools/linux-arm64.md) (experimental, tested on NVIDIA GB10).
 
 ## Install
 
@@ -100,10 +101,11 @@ is refused for unbaked cloth, soft bodies, particles, dynamic paint and
 rigid bodies, and for simulation zones whose bake cannot be verified.
 Use a portable bake where supported, or Cycles CPU in the author.
 
-`gpu.cycles_device` can be `AUTO` until the first GPU request. Render
-timings start on the worker: `first_render_in_session` is per engine and
-rendering process; `gpu_wait_ms` covers the render slot and free VRAM.
-Neither accounts for worker startup, residency admission or scene transfer.
+`gpu.cycles_device` can be `AUTO` until the first GPU request.
+`elapsed_ms` includes worker startup, residency admission and scene transfer.
+`gpu_wait_ms` covers the GPU slot and VRAM wait. `first_render_in_session`
+is per engine and rendering process. The daemon log identifies exact vs
+patched scene transfers and their timings.
 
 Inside scripts use `await ba.render.frame(...)` or `await ba.render.sequence(...)`.
 Raw `render.render` and `render.opengl` are refused in GPU-enabled sessions.
@@ -114,6 +116,70 @@ including image sequences, movie files, UDIM tiles, volumes and disk
 caches. Reload or reopen files that change on disk. Inputs that cannot
 be verified prevent rendering, not editing. Mesh Edit Mode is flushed
 without leaving it. Exit sculpt or paint mode before rendering.
+
+### Review an edit in one call
+
+With a file open, put the edit in `script_run` and its outputs in `post`:
+
+```json
+{
+  "root": "//",
+  "code": "D.objects.get('Hero').location=[1,0,0]",
+  "post": {
+    "save": "//take01.blend",
+    "preview": {"reference": "//target.png"},
+    "log": {"path": "takes.jsonl", "entry": {"round": 1, "rationale": "shift right"}}
+  }
+}
+```
+
+`//` means beside the open file. After commit, this writes a fresh copy,
+renders `take01.png`, and appends the absolute paths to the optional log.
+Use a new name each round on a filesystem with hard links. Parent folders
+can be symlinks; outputs must be new and the log must stay under `root`.
+On `post.error` earlier steps stand; retry only the missing work. These
+copies, rendered images and append-only log entries are published after
+commit, outside the file journal. Restoring a snapshot leaves them intact.
+
+Inspect the new view and `post.preview.reference.guide`. The saved frame
+stays full size. Set `preview.attach` to `full` for the comparison image,
+or use `attach: "none"` on intermediate `ba.render.frame` calls. The
+reference must be a different file from the output. Use literal frame
+numbers instead of `#` in JPEG and EXR still paths. Trial paths stay in
+`previews`; a warning lists up to five skipped paths and counts any others.
+`detail: true` requests all views within the reply limit. The next posted
+review replaces the previous scratch preview, not its saved image.
+
+### Reusing compiled shaders
+
+Sessions share `<runtime>/shader-cache`. If each task gets a new runtime,
+set `BAKU_CACHE_DIR` (or `cache_dir` in the host config) **before startup**
+to the same private, writable local directory. Mount just that directory
+read/write in each trusted sandbox; keep session directories separate.
+For example, with a read-only root in bubblewrap:
+
+```sh
+cache="$PWD/.cache/baku-shaders"
+mkdir -p -m 700 "$cache"
+# Add to the sandbox arguments, after any mounts that hide the parent:
+# --tmpfs /tmp --bind "$cache" /tmp/shaders --setenv BAKU_CACHE_DIR /tmp/shaders
+```
+
+This root overrides inherited `XDG_CACHE_HOME`, `OPTIX_CACHE_PATH`,
+`CUDA_CACHE_PATH`, `__GL_SHADER_DISK_CACHE_PATH` and `MESA_SHADER_CACHE_DIR`
+inside Baku. Keep driver databases on local storage. Use separate roots
+for different Blender builds to avoid evicting each other's kernels.
+Cycles also uses the root for eligible Metal archives on macOS 15.4+. Native Windows Blender
+caches under `%LOCALAPPDATA%` follow platform policy.
+
+`BAKU_SHADER_CACHE_SIZE` budgets half for the graphics driver, one eighth
+each for OptiX and CUDA, and the rest for Blender SPIR-V. Baku trims only
+its SPIR-V share. Drivers manage their own databases; explicit kernel
+limits and independent archives can change total usage. Zero disables
+persistent caching. If a bucket or trim lock fails, `session.info` reports
+`gpu.cache_fallback` with the reason and scratch root. Renderer restarts
+can reuse that cache until the session closes. If even the scratch
+cache is unavailable, editing continues with disk caching disabled.
 
 ### Idle checkpoints
 

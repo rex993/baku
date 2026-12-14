@@ -345,7 +345,12 @@ impl SessionManager {
                 SupervisorError::io(format!("create runtime directory {}", dir.display()), e)
             })?;
         }
-        self.shader_cache.ensure()
+        if self.config.shader_cache_size != 0 {
+            // Reject a bad root here. The daemon validates the contents
+            // and can fall back to its own scratch if they are unusable.
+            self.shader_cache.ensure_root()?;
+        }
+        Ok(())
     }
 
     // -- configuration ----------------------------------------------------
@@ -770,7 +775,6 @@ impl SessionManager {
         let parked_gpu = crate::parking::worker_gpu(&self.runtime_root, session_id)
             .map_err(SupervisorError::Internal)?;
         let program = self.resolve_daemon_program()?;
-        self.shader_cache.ensure()?;
         if let Some(parent) = socket_path.parent() {
             ensure_private_dir(parent).map_err(|e| {
                 SupervisorError::io(format!("create socket directory {}", parent.display()), e)
@@ -833,6 +837,10 @@ impl SessionManager {
             .env("BAKU_GPU", if gpu.enabled { "1" } else { "0" })
             .env(ba_protocol::platform::ENV_GPU_REASON, &gpu.reason)
             .env("BAKU_CACHE_DIR", &self.shader_cache.root)
+            .env(
+                "BAKU_SHADER_CACHE_SIZE",
+                self.config.shader_cache_size.to_string(),
+            )
             .env("BAKU_RUNTIME_DIR", &self.runtime_root)
             .env(
                 "BAKU_IDLE_SHUTDOWN_SECS",
@@ -841,6 +849,27 @@ impl SessionManager {
             .env("BAKU_SESSION", session_id);
         for (key, value) in &self.daemon.env {
             command.env(key, value);
+        }
+        if self.config.shader_cache_size != 0 {
+            // A launcher's vendor variables otherwise win over XDG_CACHE_HOME.
+            // Pin these before exec; the daemon checks the buckets and may
+            // redirect all four to scratch before loading the driver.
+            let paths = ShaderCache::driver_paths(&self.shader_cache.root);
+            if paths.iter().any(|(key, path)| {
+                command
+                    .get_envs()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.map(OsString::from))
+                    .unwrap_or_else(|| std::env::var_os(key))
+                    .is_some_and(|v| v != path.as_os_str())
+            }) {
+                let _ = writeln!(
+                    &log,
+                    "shader cache: overriding launcher cache paths with {}",
+                    self.shader_cache.root.display()
+                );
+            }
+            command.envs(paths);
         }
         command
             .stdin(Stdio::null())
@@ -1806,9 +1835,11 @@ pub fn not_exited(session_id: &str, pid: Option<u32>, wait: &ExitWait) -> Value 
         "alive": pid.is_some(),
         "reason": wait.reason,
         "running": wait.running,
-        "action": format!(
-            "ba daemon stop --session {session_id} --kill (ends what it runs)"
-        ),
+        "action": if cfg!(windows) {
+            format!("ba daemon stop --session {session_id} --kill (TerminateProcess; ends what it runs)")
+        } else {
+            format!("ba daemon stop --session {session_id} --kill (SIGTERM, then SIGKILL; ends what it runs)")
+        },
     })
 }
 
@@ -2007,4 +2038,26 @@ fn now_unix() -> f64 {
 
 fn round_ms(ms: f64) -> f64 {
     (ms * 1000.0).round() / 1000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// --kill names how it ends the processes on this platform.
+    #[test]
+    fn the_forced_stop_says_how_it_ends_a_session() {
+        let wait = ExitWait {
+            exited: false,
+            reason: None,
+            running: None,
+        };
+        let action = not_exited("shot", Some(7), &wait)["action"].to_string();
+        let how = if cfg!(windows) {
+            "TerminateProcess"
+        } else {
+            "SIGTERM, then SIGKILL"
+        };
+        assert!(action.contains(how), "{action}");
+    }
 }

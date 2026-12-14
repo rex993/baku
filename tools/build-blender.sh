@@ -34,13 +34,14 @@ PATCH_FILE="${BAKU_PATCH:-${REPO_ROOT}/patches/blender-5.3-ba-lib.patch}"
 BLENDER_TAG="v5.3.0"
 BLENDER_COMMIT="02f0899d78e374b63e7181d9061e1f7ab03419cc"
 OPTIX_TAG="v8.1.0"
+OPTIX_COMMIT="50021ea0af6d41609a97777ceebbdf1e1d34efe7"
 
-case "$(uname -s)" in
-  Darwin)
+PLATFORM_LIBS="$(bash "${REPO_ROOT}/tools/blender-platform.sh")"
+case "$PLATFORM_LIBS" in
+  macos_arm64)
     # One SDK for the compiler's default sysroot (which xcrun matches to the running OS, possibly
     # the Command Line Tools') and Blender's CMAKE_OSX_SYSROOT (the active developer dir's).
     export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-    PLATFORM_LIBS="macos_arm64"
     LIB_FILE="libbaku.dylib"
     PLATFORM_ARGS=(
       -DWITH_METAL_BACKEND=ON
@@ -51,8 +52,7 @@ case "$(uname -s)" in
       -DWITH_CYCLES_DEVICE_HIP=OFF
     )
     ;;
-  *)
-    PLATFORM_LIBS="linux_x64"
+  linux_*)
     LIB_FILE="libbaku.so"
     PLATFORM_ARGS=(
       -DWITH_VULKAN_BACKEND=ON
@@ -98,8 +98,21 @@ if [ -n "${CCACHE:-}" ]; then
   EXTRA_ARGS+=("-DCMAKE_C_COMPILER_LAUNCHER=${CCACHE}" "-DCMAKE_CXX_COMPILER_LAUNCHER=${CCACHE}")
 fi
 
-if [ "${PLATFORM_LIBS}" = "linux_x64" ] && [ ! -d "${OPTIX_DIR}/.git" ]; then
+if [[ $PLATFORM_LIBS == linux_* ]] && [ ! -d "${OPTIX_DIR}/.git" ]; then
   git clone --depth 1 --branch "${OPTIX_TAG}" https://github.com/NVIDIA/optix-dev.git "${OPTIX_DIR}"
+fi
+if [[ $PLATFORM_LIBS == linux_* ]] && [ "$(git -C "${OPTIX_DIR}" rev-parse HEAD)" != "${OPTIX_COMMIT}" ]; then
+  echo "OptiX ${OPTIX_TAG} in ${OPTIX_DIR} is not the pinned ${OPTIX_COMMIT}" >&2
+  exit 1
+fi
+
+# Clang 18 needs a dependent template disambiguator in Blender 5.3.0.
+# Keep this compiler fix separate from the versioned Baku ABI patch.
+if [ "$PLATFORM_LIBS" = linux_arm64 ]; then
+  fix="${REPO_ROOT}/patches/blender-5.3-kdtree.patch"
+  if ! git -C "$BLENDER_DIR" apply --reverse --check "$fix" 2>/dev/null; then
+    git -C "$BLENDER_DIR" apply "$fix"
+  fi
 fi
 
 # Apply our C ABI shim patch idempotently
@@ -133,7 +146,7 @@ cmake -S "${BLENDER_DIR}" -B "${BUILD_DIR}" -G Ninja \
   -DWITH_BLENDER_THUMBNAILER=OFF \
   -DWITH_DOC_MANPAGE=OFF \
   "${PLATFORM_ARGS[@]}" \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 if [ -n "${BLENDER_CONFIGURE_ONLY:-}" ]; then
   exit 0
@@ -171,7 +184,7 @@ rm -rf "${INSTALL_DIR}/5.3/python/bin"
 # Cycles' precompiled CUDA/OptiX and HIP kernels (Linux), from the official Blender 5.3.0 at
 # PORTABLE_BLENDER_DIR (tools/fetch-cycles-kernels.sh fetches just them): this build makes none
 # (WITH_CYCLES_{CUDA,HIP}_BINARIES=OFF); without them Cycles has no NVIDIA/AMD GPU, so missing ones fail.
-if [ "${PLATFORM_LIBS}" = "linux_x64" ]; then
+if [[ $PLATFORM_LIBS == linux_* ]]; then
   KERNELS="${PORTABLE_BLENDER}/5.3/scripts/addons_core/cycles/lib"
   for pattern in 'kernel_sm_*.cubin.zst' 'kernel_compute_*.ptx.zst' 'kernel_optix*.ptx.zst' 'kernel_gfx*.fatbin.zst'; do
     if ! compgen -G "${KERNELS}/${pattern}" > /dev/null; then

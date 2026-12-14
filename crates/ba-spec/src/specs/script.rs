@@ -14,7 +14,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![CommandSpec {
         name: "script.run".into(),
         category: "script".into(),
-        summary: "Run JavaScript with bpy (D, C), await ba commands and access files via fs. Optional post: inspect, preview and checkpoint the edit in one call.".into(),
+        summary: "Run JavaScript with bpy (D, C), await ba commands, and use fs.read, fs.write, fs.list, fs.exists and fs.stat. Edit, save and preview in one call.".into(),
         description: "Globals: ba, bulk, bpy, D, C, globalThis, fs, params and console.\nIn GPU-enabled sessions use await ba.render.frame or ba.render.sequence. Raw render.render and render.opengl are refused (INVALID_STATE). Isolated bakes require internal, non-tiled image textures.\nD and C are bpy.data and bpy.context, with RNA properties, collections, ops and ID properties as in bpy.\nCollection members win over item names: use .get(name) for clashing or computed names. RNA functions take positional args or one trailing {name: value}.\nbulk (also ba.bulk) takes typed arrays without JSON: bulk.mesh_upload, bulk.vertex_groups and bulk.vertex_group_weights, each described by ba describe bulk.<name>.\nfs works under root (read and write) and the module paths (read only), by a relative path or an absolute one inside the base: read and write are UTF-8 text, the others work for any file, a .blend included.\nPython is not available inside a script: the VM has no Python runtime. bpy.ops runs Blender's own operators, those Blender writes in Python included, and refuses any that can run code or Python files, enable add-ons or extensions, change preferences or auto-run, or start programs, as well as Python operators that are not Blender's own.\nThe program comes one way: code with the source, or path with its file, which the daemon reads (path is how MCP or the socket runs a file, and it needs no shell, so a program with quotes or $' stays intact).\npost is validated before execution. It runs after a successful commit. The summary describes the program alone.\nConfined VM (psychoscript) in the daemon; ba calls make no socket round trip. INVALID_STATE on a ba-daemon built with --no-default-features.".into(),
         side_effects: "Whatever the called commands, the post steps and direct bpy writes change.".into(),
         cost_hint: "The called commands and post steps plus small per-call VM overhead.".into(),
@@ -81,6 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "description": "Cap on the bytes of logs kept; the rest is cut and truncated is set."
                 },
                 "module_paths": {
+                    "title": "Dirs import './h.js' resolves in; [root] reuses helpers fs.write saved",
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Read-only directories module files are imported from, statically (import { f } from './mod.js') and dynamically (const { f } = await import('./mod.js')). Defaults to config.script_module_paths. \"bpy\", \"mathutils\" and \"bpy_extras.object_utils\" are builtin modules, imported from anywhere."
@@ -93,34 +94,49 @@ pub fn specs() -> Vec<CommandSpec> {
                 "root": {
                     "title": "Directory fs reads and writes text files in",
                     "type": "string",
-                    "description": "Absolute path of an existing directory fs reads and writes text files under; module paths are readable too."
+                    "description": "Absolute path of an existing directory fs reads and writes text files under (a hard-linked file in place, not atomically); module paths are readable too."
                 },
                 "atomic": {
                     "type": "boolean",
                     "default": true,
-                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes included; false keeps the changes made up to the failure. Files the run saved with session.save keep its state; the error's details.saved lists them; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
+                    "description": "Roll the scene back to before the run when the run fails, bpy.app writes and the files image.save and fs.write wrote included (details.files); false keeps the changes made up to the failure. Files the run saved with session.save, renders and exports keep its state; details.saved lists the saves; config.set changes stay. When the run opened, reset or restored the file, or started from an empty scene, details.scene is what the session holds after the rollback (filepath, objects, camera) and details.undone the call it undid."
                 },
                 "post": {
-                    "title": "Read-back, preview and checkpoint after the program",
+                    "title": "After commit: inspect, save a new .blend copy, preview, checkpoint, append log",
                     "type": "object",
                     "minProperties": 1,
-                    "description": "After a successful program, inspect, render and checkpoint in that order. No job options. The first failure stops the remaining steps and returns post.error; the edit stands.",
+                    "description": "After commit, run the requested steps in order: inspect, save, preview, checkpoint, log. No job options. The first failure stops the rest and returns post.error; the edit and completed steps stand.",
                     "properties": {
                         "inspect": {
                             "type": "object",
                             "additionalProperties": true,
                             "description": "scene.inspect's params, for post.inspect."
                         },
+                        "save": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "New .blend path for session.save with copy:true. // is beside the open file. New outputs require hard links; parent folders may be symlinked; no linked files or overwrite."
+                        },
                         "preview": {
                             "type": "object",
                             "additionalProperties": true,
-                            "description": "render.frame params; MCP attaches its preview."
+                            "description": "render.frame params. With save, defaults to a sibling PNG at scene settings and attach:small (current view ≤512px); attach:full shows the comparison. With save or log, use a new output file matching its suffix. A logged preview requires a PNG path or save."
                         },
                         "checkpoint": {
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 128,
                             "description": "Snapshot name. Each named checkpoint saves a full .blend in scratch and protects the parked session from eviction."
+                        },
+                        "log": {
+                            "type": "object",
+                            "description": "Append one persistent JSONL object under root only after all steps succeed; this file is outside script rollback. Existing records must be complete, newline-terminated objects. The whole log must fit config.script_max_source_bytes.",
+                            "properties": {
+                                "path": {"type": "string", "minLength": 1, "description": "Literal fs path under root (required); no symlinks."},
+                                "entry": {"type": "object", "additionalProperties": true, "description": "Caller data. Absolute output paths are added as blend and png when requested; omit those keys."}
+                            },
+                            "required": ["path", "entry"],
+                            "additionalProperties": false
                         }
                     },
                     "additionalProperties": false
@@ -128,7 +144,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "detail": {
                     "type": "boolean",
                     "default": false,
-                    "description": "Include logs, per-command call counts and times, and modules."
+                    "description": "Include logs, per-command call counts and times, modules and the full post.preview reference measurements."
                 }
             },
             "required": [],
@@ -152,25 +168,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 "result_file": {"type": "string", "description": "The JSON file in the session's scratch dir holding a result past 32 KiB."},
                 "result_bytes": {"type": "integer", "description": "result_file's size."},
                 "truncated": {"type": "boolean", "description": "Whether max_output_bytes cut the logs."},
-                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Distinct command warnings, prefixed with the command; at most 20."},
-                "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths the commands wrote or returned plus files fs.write wrote; at most 20 from commands."},
-                "previews": {"type": "array", "items": {"type": "string"}, "description": "The preview.path of each image the commands rendered (render.frame, render.contact_sheet), in call order: sized and encoded for a model. MCP attaches each as an image; on the CLI read these to look at the renders."},
+                "warnings": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 command warnings, plus one listing up to five omitted trial paths."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Image, video and .blend paths (at most 20 from the program's commands), plus fs.write files and posted saves and renders."},
+                "previews": {"type": "array", "items": {"type": "string"}, "description": "All preview paths in call order. On post.save + preview, MCP attaches only the final view unless detail:true; trials_omitted counts earlier paths. Read trials before rendering to the same path again. The next posted view replaces the previous scratch preview; saved images persist. attach:none makes no preview."},
                 "post": {
                     "type": "object",
-                    "description": "With post: each step's result under its key, in the order run (inspect, preview, checkpoint). A failing step stops the rest and adds error {failed: inspect, preview or checkpoint, code, message, fix_hint, details, elapsed_ms, gpu_wait_ms}; the program's result, scene and saved files stand.",
+                    "description": "Completed steps under their keys. On error, failed names the step that stopped the rest. The result, scene and completed files stand. Posted copies, rendered images and log entries persist across snapshot restores.",
                     "properties": {
-                        "result_file": {"type":"string","description":"Complete post receipt when it and the inline return exceed 32 KiB. A return in result_file uses no inline space."},
+                        "result_file": {"type":"string","description":"Post command receipts when they and the inline return exceed 32 KiB. Log confirmation stays inline. A return in result_file uses no inline space."},
                         "result_bytes":{"type":"integer"},
                         "inspect": {"type": "object", "description": "scene.inspect's result."},
-                        "preview": {"type": "object", "description": "Frame, camera, bytes, stats, reference, warnings, render_ms, gpu_wait_ms and first_render_in_session when reported. The image path is in previews; the output path is in files."},
+                        "save": {"type": "object", "description": "Copy path, bytes and any problems on reopen."},
+                        "preview": {"type": "object", "description": "Frame, camera, samples, bytes, stats, reference, warnings and render timings when reported. With save, reference is reduced to guide unless detail:true. The image path is in previews; the output path is in files."},
                         "checkpoint": {"type": "object", "description": "Snapshot name, parent and bytes."},
+                        "log": {"type": "object", "description": "Absolute log path and bytes appended, including the newline."},
                         "error": {
                             "type": "object",
                             "properties": {
                                 "details": {},
                                 "elapsed_ms":{"type":"number"},
                                 "gpu_wait_ms":{"type":"number"},
-                                "failed": {"type": "string", "enum": ["inspect", "preview", "checkpoint"]},
+                                "failed": {"type": "string", "enum": ["inspect", "save", "preview", "checkpoint", "log"]},
                                 "code": {"type": "string"},
                                 "message": {"type": "string"},
                                 "fix_hint": {"type": "string"}
@@ -183,12 +201,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
                 "changed": {
                     "type": "object",
-                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), for which the run can discard a staged position or restore its pre-run copy. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks.",
+                    "description": "Present when the run wrote to the scene: an RNA write, or a call whose spec's scene_write says it changes the scene with its parameters (camera.fit only with apply; config.set never), for which the run can discard a staged position or restore its pre-run copy. Objects and materials with added/removed/changed counts and up to 10 names; every other datablock kind under datablocks. With post.save, zero counters and empty groups are omitted unless detail:true.",
                     "properties": {"objects": {"type": "object"}, "materials": {"type": "object"}, "datablocks": {"type": "object"}}
                 },
                 "problems": {
                     "type": "object",
-                    "description": "Present when a run that changed the scene left problems, or its last session.save warned what the file loses on reopen: counts by severity and up to 3 of the most severe (severity, code, object, message, fix_hint, fix {command, params, cli} when known).",
+                    "description": "Present when a run that changed the scene left problems, or its last session.save warned what the file loses on reopen: counts by severity and up to 3 of the most severe (severity, code, object, message, fix_hint, fix {command, params, cli} when known). With post.save, advisory text without a fix is omitted unless detail:true.",
                     "properties": {
                         "errors": {"type": "integer", "minimum": 0},
                         "warnings": {"type": "integer", "minimum": 0},
@@ -274,6 +292,10 @@ pub fn specs() -> Vec<CommandSpec> {
             CommandExample {
                 params: json!({"code": "D.objects['Cube'].location[2] = 1;\nreturn 'raised';", "post": {"inspect": {"type_filter": ["MESH"], "limit": 20}, "preview": {"path": "/tmp/cube.png"}, "checkpoint": "raised"}}),
                 note: "Edit, then read back, preview and checkpoint in the same call (result.post)".into(),
+            },
+            CommandExample {
+                params: json!({"code":"D.objects.get('Hero').location=[1,0,0];", "root":"//", "post":{"save":"//take01.blend","preview":{"reference":"//target.png"},"log":{"path":"takes.jsonl","entry":{"round":1,"rationale":"Shift right"}}}}),
+                note: "With a file open, save a new copy, render take01.png and append one record on success.".into(),
             },
         ],
         mutating: true,

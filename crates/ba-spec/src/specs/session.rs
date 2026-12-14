@@ -24,6 +24,7 @@ const GPU_INFO: &str = r#"{
 pub fn specs() -> Vec<CommandSpec> {
     let gpu_info: serde_json::Value = serde_json::from_str(GPU_INFO).expect("valid GPU schema");
     let mut details = gpu_info.clone();
+    details["properties"]["cache_fallback"] = json!({"type":"object","description":"Scratch root and reason for cache fallback or disablement.","properties":{"root":{"type":"string"},"reason":{"type":"string"}}});
     details["properties"]["version"] =
         json!({"type":"string","description":"Renderer driver version once initialized."});
     details["properties"]["input_error"] = json!({"type":"string","description":"An unverified input or live simulation prevents isolated rendering."});
@@ -76,11 +77,11 @@ pub fn specs() -> Vec<CommandSpec> {
             summary: "Editor pid, uptime, file size/mtime, dirty flag, snapshots, build, GPU worker, commands. → session.ping: liveness.".into(),
             description: "file reports the saved .blend's size and modification time: compare them with an earlier call's to tell whether another session or tool saved over it, without reading the scene.\nCompare two digests to detect whether anything that reaches a render changed.\nThe digest is the contact sheet's tile cache key.\nsnapshots lists the checkpoints in creation order; use scene.inspect for scene contents.".into(),
             side_effects: "".into(),
-            cost_hint: "Cheap by default; digest saves a scene copy, producer also hashes its file dependencies.".into(),
+            cost_hint: "Cheap by default; digest and producer save a scene copy, producer also hashes its file dependencies. Never starts, waits for or evicts a GPU renderer.".into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
-                    "producer": {"type":"boolean","description":"Fingerprint the live producer and its files. In a GPU session this probes the renderer, starting it if necessary."},
+                    "producer": {"type":"boolean","description":"Fingerprint the live scene, its files and the GPU renderer that last ran this session's renders, or the session's class before the first."},
                     "digest": {"type": "boolean", "default": false, "description": "Also return the scene's content digest; saves a copy of the scene to hash it."}
                 },
                 "additionalProperties": false
@@ -94,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "uptime_s": {"type": "number", "description": "Since daemon start."},
                     "idle_seconds": {"type": "number", "minimum": 0, "description": "As session.ping reports it; this call is itself a command, so it reports the gap before it."},
                     "gpu": details,
-                    "producer":{"type":"object","properties":{"content":{"type":"string"},"fence":{"type":"string"}},"required":["content","fence"]},
+                    "producer":{"type":"object","properties":{"content":{"type":"string","description":"Hash of the scene, its files, config, environment and build: the reusable part of a recipe key."},"gpu":{"type":"string","description":"Hash of the GPU renderer that last ran this session's renders (device, driver, runtimes, Cycles devices), or of the session's class when none has."},"fence":{"type":"string","description":"Hash of the scene's edit generation and file identities: a recipe record must match its probe's."},"renderer":{"type":["object","string"],"description":"What gpu hashes: the renderer's GPU, driver, runtimes and Cycles devices, or the session's class."}},"required":["content","gpu","fence","renderer"]},
                     "command_count": {"type": "integer", "description": "Commands successfully executed in this session; session.ping, job.* and config.* are not counted."},
                     "registered_commands": {"type": "integer"},
                     "commands": {"type": "array", "items": {"type": "string"}, "description": "Registered command names."},
@@ -239,7 +240,7 @@ pub fn specs() -> Vec<CommandSpec> {
             category: "session".into(),
             summary: "Write the current scene to a .blend file. → snapshot.save: RAM checkpoints.".into(),
             description: "As Blender's save: data-blocks nothing uses (zero users, no fake user) are not written; snapshot.save keeps them.\nUse asset.export for glTF/USD/FBX exchange formats.".into(),
-            side_effects: "Writes or overwrites the target file; with copy=false also changes the session filepath and clears dirty.".into(),
+            side_effects: "Writes or overwrites the target file, which stays when an atomic script.run fails or a snapshot is restored; with copy=false also changes the session filepath and clears dirty.".into(),
             cost_hint: "Grows with scene size and compression.".into(),
             params_schema: json!({
                 "type": "object",

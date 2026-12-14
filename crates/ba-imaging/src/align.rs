@@ -12,6 +12,9 @@
 
 use image::{RgbImage, imageops};
 
+mod guide;
+pub use guide::{Geometry, Guide, Hotspot, Residual};
+
 /// Luma of an RGB8 image, row-major, 0..1.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Luma {
@@ -1097,31 +1100,31 @@ fn edt_1d(f: &[f64], out: &mut [f64]) {
     }
 }
 
-/// Mean distance from each edge pixel of `a` to the nearest edge of `b` (`b_distance`), within
-/// the rectangle [x0, y0, x1, y1); None when `a` has no edge there or `b` none at all.
-fn mean_edge_distance(a: &[bool], b_distance: &[f64], width: u32, rect: [u32; 4]) -> Option<f64> {
-    let (mut sum, mut n) = (0.0, 0u64);
+/// Mean distance and fraction within one pixel from the edges of `a` in [x0, y0, x1, y1)
+/// to the nearest edge of `b`; None when `a` has no edge there or `b` none at all.
+fn edge_stats(a: &[bool], b_distance: &[f64], width: u32, rect: [u32; 4]) -> Option<(f64, f64)> {
+    let (mut sum, mut hits, mut n) = (0.0, 0u64, 0u64);
     for y in rect[1]..rect[3] {
         for x in rect[0]..rect[2] {
             let i = (y * width + x) as usize;
             if a[i] && b_distance[i].is_finite() {
                 sum += b_distance[i];
+                hits += u64::from(b_distance[i] <= 1.0);
                 n += 1;
             }
         }
     }
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then(|| (sum / n as f64, hits as f64 / n as f64))
 }
 
-/// Symmetric edge (chamfer) distance in pixels within a rectangle: the mean of the render's
-/// edges' distance to the reference's edges and the reference's edges' distance to the
-/// render's; one side alone when the other has no edges there; None when neither has.
-fn edge_distance(maps: &EdgeMaps, width: u32, rect: [u32; 4]) -> Option<f64> {
-    let a = mean_edge_distance(&maps.render, &maps.reference_distance, width, rect);
-    let b = mean_edge_distance(&maps.reference, &maps.render_distance, width, rect);
+/// Symmetric chamfer distance in pixels and overlap, averaged both ways. A one-sided
+/// region still has a distance, but overlap requires edges on both sides.
+fn edge_metrics(maps: &EdgeMaps, width: u32, rect: [u32; 4]) -> (Option<f64>, Option<f64>) {
+    let a = edge_stats(&maps.render, &maps.reference_distance, width, rect);
+    let b = edge_stats(&maps.reference, &maps.render_distance, width, rect);
     match (a, b) {
-        (Some(a), Some(b)) => Some((a + b) / 2.0),
-        (one, other) => one.or(other),
+        (Some((a, x)), Some((b, y))) => (Some((a + b) / 2.0), Some((x + y) / 2.0)),
+        (one, other) => (one.or(other).map(|(d, _)| d), None),
     }
 }
 
@@ -1160,17 +1163,17 @@ pub struct Comparison {
     pub rgb_mean: [[f64; 3]; 2],
     /// The grid's cells in row-major order.
     pub regions: Vec<RegionComparison>,
+    /// Cues from the same block matches, edge maps and fitted pixels.
+    pub guide: Guide,
 }
 
-fn rgb_mean(img: &RgbImage) -> [f64; 3] {
-    let mut sum = [0.0; 3];
-    for p in img.pixels() {
-        for c in 0..3 {
-            sum[c] += f64::from(p[c]);
-        }
-    }
-    let n = f64::from(img.width()) * f64::from(img.height()) * 255.0;
-    sum.map(|s| if n > 0.0 { s / n } else { 0.0 })
+fn cell_rect([col, row]: [u32; 2], w: u32, h: u32, grid: u32) -> [u32; 4] {
+    [
+        col * w / grid,
+        row * h / grid,
+        (col + 1) * w / grid,
+        (row + 1) * h / grid,
+    ]
 }
 
 /// Compares a render with a reference of the same size on a `grid` x `grid` grid: block
@@ -1178,14 +1181,20 @@ fn rgb_mean(img: &RgbImage) -> [f64; 3] {
 /// distances ([`edges`], [`distance_to`]) over the image and per cell, and mean luma and colour.
 pub fn compare(render: &RgbImage, reference: &RgbImage, grid: u32) -> Comparison {
     let (w, h) = render.dimensions();
+    let grid = grid.max(1);
     assert_eq!(
         reference.dimensions(),
         (w, h),
         "compare needs images of the same size"
     );
     let (lr, lf) = (Luma::from_rgb8(render), Luma::from_rgb8(reference));
-    let matches = block_match(&lr, &lf, grid, grid);
-    let transform = refine_similarity(&matches, &lr, &lf, grid, grid);
+    let (matches, transform) = if w == 0 || h == 0 {
+        (Vec::new(), fit_similarity(&[], w, h))
+    } else {
+        let matches = block_match(&lr, &lf, grid, grid);
+        let transform = refine_similarity(&matches, &lr, &lf, grid, grid);
+        (matches, transform)
+    };
     let (er, ef) = (edges(&lr), edges(&lf));
     let maps = EdgeMaps {
         render_distance: distance_to(&er, w, h),
@@ -1207,27 +1216,28 @@ pub fn compare(render: &RgbImage, reference: &RgbImage, grid: u32) -> Comparison
     let regions = matches
         .iter()
         .map(|m| {
-            let [col, row] = m.cell;
-            let rect = [
-                col * w / grid,
-                row * h / grid,
-                (col + 1) * w / grid,
-                (row + 1) * h / grid,
-            ];
+            let rect = cell_rect(m.cell, w, h, grid);
             RegionComparison {
                 cell: m.cell,
                 shift: m.shift,
                 luma_diff: mean(&lr, rect) - mean(&lf, rect),
-                edge_distance: edge_distance(&maps, w, rect),
+                edge_distance: edge_metrics(&maps, w, rect).0,
             }
         })
         .collect();
+    let (edge_distance, overlap) = edge_metrics(&maps, w, whole);
+    // On constant grey, roundoff alone can give Sobel a nonzero maximum. Never
+    // treat these edges as evidence for alignment, even if they overlap exactly.
+    let varies = |l: &Luma| l.data.windows(2).any(|p| (p[0] - p[1]).abs() > 1e-9);
+    let overlap = overlap.filter(|_| varies(&lr) && varies(&lf));
+    let (guide, rgb_mean) = guide::measure(render, reference, grid, &matches, transform, overlap);
     Comparison {
         transform,
-        edge_distance: edge_distance(&maps, w, whole),
+        edge_distance,
         luma_mean: [mean(&lr, whole), mean(&lf, whole)],
-        rgb_mean: [rgb_mean(render), rgb_mean(reference)],
+        rgb_mean,
         regions,
+        guide,
     }
 }
 
@@ -1319,12 +1329,15 @@ pub fn comparison_composite(render: &RgbImage, reference: &RgbImage) -> Result<R
 // --------------------------------------------------------------------------- //
 
 /// A render compared with a reference image file: how the reference was fitted to the render,
-/// the comparison on a 4 x 4 grid, and the composite.
+/// the comparison on a 4 x 4 grid, and optionally the composite.
 #[derive(Debug, Clone)]
 pub struct ReferenceComparison {
     pub fit: ReferenceFit,
     pub comparison: Comparison,
-    pub composite: RgbImage,
+    /// Render / reference fine detail at the coarser native resolution,
+    /// only when significant. Comparing an upscaled target would bias it.
+    pub detail8: Option<[f64; 2]>,
+    pub composite: Option<RgbImage>,
 }
 
 /// The grid of a reference comparison: 4 x 4 cells.
@@ -1357,6 +1370,7 @@ pub fn compare_with_reference(
     rgba: &[u8],
     alpha: bool,
     reference: &std::path::Path,
+    composite: bool,
 ) -> Result<ReferenceComparison, String> {
     let pixels = image::RgbaImage::from_raw(width, height, rgba.to_vec()).ok_or_else(|| {
         format!(
@@ -1372,10 +1386,57 @@ pub fn compare_with_reference(
             image::Rgb([r, g, b])
         })
     };
-    let (fitted, fit) = fit_reference(&read_reference(reference)?, width, height);
+    let source = read_reference(reference)?;
+    let (fitted, fit) = fit_reference(&source, width, height);
+    let mut comparison = compare(&render, &fitted, REFERENCE_GRID);
+    let g = &mut comparison.guide;
+    // Grain can coexist with a coherent lighting error. Check for twice
+    // the detail energy even when it isn't the dominant residual.
+    let fine = g.residual == Residual::Fine;
+    let [x, y, cw, ch] = fit.crop;
+    let enough_pixels = width.min(height).min(cw).min(ch) >= 16;
+    let check_detail = !fit.aspect_differs
+        && enough_pixels
+        && (fine
+            || (g.residual != Residual::Same
+                && matches!(g.geometry, Geometry::Aligned | Geometry::Offset)));
+    // Compare at the coarser resolution: upsampling the target blurs
+    // contrast. Share the downsample with the fine-detail check.
+    let check_contrast =
+        enough_pixels && g.geometry == Geometry::Aligned && !fine && g.residual != Residual::Same;
+    let small = (fit.scale > 1.0 && (check_detail || check_contrast))
+        .then(|| imageops::resize(&render, cw, ch, imageops::FilterType::Triangle));
+    if fit.scale > 1.0 {
+        g.contrast_x = if check_contrast && let Some(small) = &small {
+            let crop = fit
+                .aspect_differs
+                .then(|| imageops::crop_imm(&source, x, y, cw, ch).to_image());
+            guide::native_contrast(
+                small,
+                crop.as_ref().unwrap_or(&source),
+                REFERENCE_GRID,
+                fit.scale,
+            )
+        } else {
+            None
+        };
+    }
+    let detail8 = if check_detail {
+        let [a, b] = if let Some(small) = &small {
+            [guide::detail8(small), guide::detail8(&source)]
+        } else {
+            [guide::detail8(&render), guide::detail8(&fitted)]
+        };
+        (fine || (a >= 2.0 && a * a > 2.0 * b * b)).then_some([a, b])
+    } else {
+        None
+    };
     Ok(ReferenceComparison {
         fit,
-        comparison: compare(&render, &fitted, REFERENCE_GRID),
-        composite: comparison_composite(&render, &fitted)?,
+        comparison,
+        detail8,
+        composite: composite
+            .then(|| comparison_composite(&render, &fitted))
+            .transpose()?,
     })
 }

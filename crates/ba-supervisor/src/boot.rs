@@ -353,10 +353,9 @@ mod tests {
 
     /// Simulate a silent worker or a residency wait in a real child without a shell.
     #[test]
+    #[ignore = "the boot log writer the boot tests spawn"]
     fn boot_log_writer() {
-        let Some(log) = std::env::var_os("BA_TEST_BOOT_LOG") else {
-            return;
-        };
+        let log = std::env::var_os("BA_TEST_BOOT_LOG").expect("run by spawning_into");
         let mut file = std::fs::File::create(log).unwrap();
         let stage = std::env::var("BA_TEST_BOOT_STAGE").unwrap();
         writeln!(file, "{LINE_PREFIX}{stage}").unwrap();
@@ -369,7 +368,7 @@ mod tests {
 
     fn spawning_into(log: &Path, stage: Stage) -> Child {
         std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "boot::tests::boot_log_writer"])
+            .args(["--exact", "boot::tests::boot_log_writer", "--ignored"])
             .env("BA_TEST_BOOT_LOG", log)
             .env("BA_TEST_BOOT_STAGE", stage.as_str())
             .stdout(std::process::Stdio::null())

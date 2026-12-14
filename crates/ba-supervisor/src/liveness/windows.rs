@@ -344,13 +344,23 @@ pub(crate) fn unlock_range(file: &File) {
     }
 }
 
-fn file_id(file: &File) -> Option<(u32, u64)> {
+fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     // SAFETY: a plain old data struct, zeroed before the call fills it.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: the handle is open and info is a valid out pointer.
     if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-        return None;
+        return Err(io::Error::last_os_error());
     }
+    Ok(info)
+}
+
+/// Like Unix MetadataExt::nlink, for checking an append target on Windows.
+pub fn link_count(file: &File) -> io::Result<u32> {
+    Ok(file_info(file)?.nNumberOfLinks)
+}
+
+fn file_id(file: &File) -> Option<(u32, u64)> {
+    let info = file_info(file).ok()?;
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Some((info.dwVolumeSerialNumber, index))
 }

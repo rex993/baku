@@ -17,8 +17,8 @@ struct Runtime {
 impl Runtime {
     /// `tasks`: the config file's `tasks`, or no key (the default).
     fn new(tag: &str, tasks: Option<bool>) -> Self {
-        let dir = ba_protocol::transport::test_root()
-            .join(format!("baku-tasks-{tag}-{}", std::process::id()));
+        let dir =
+            ba_test_support::test_root().join(format!("baku-tasks-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let config = match tasks {

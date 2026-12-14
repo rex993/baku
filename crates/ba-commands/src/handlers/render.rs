@@ -411,6 +411,65 @@ pub fn init_cycles_device(eng: &BlenderEngine, config: &ba_protocol::BaConfig) {
     let _ = eng.cycles_warm_kernels();
 }
 
+/// The Cycles compute device type of this process and every device of that type switched on in
+/// the add-on's preferences, by id, exactly what Blender's device selection renders on
+/// (`addons["cycles"].preferences.devices`). The ids name each card and its bus, so two identical
+/// cards, or a card added or removed, are told apart.
+pub fn enabled_cycles_devices() -> Result<Value, CommandError> {
+    let fail = |e: blender_sys::ShimError| {
+        CommandError::new(
+            ErrorCode::BlenderError,
+            format!("Cannot read the Cycles devices: {}", e.message),
+        )
+    };
+    crate::mirror::with_scope(|| {
+        let context = blender_sys::rna::root(1).map_err(fail)?;
+        let prefs = blender_sys::rna::path_resolve(
+            context,
+            "preferences.addons[\"cycles\"].preferences",
+            false,
+        )
+        .map_err(fail)?;
+        let devices = blender_sys::rna::path_resolve(prefs.num, "devices", false).map_err(fail)?;
+        if prefs.tag != blender_sys::rna::HANDLE || devices.tag != blender_sys::rna::HANDLE {
+            return Err(CommandError::new(
+                ErrorCode::BlenderError,
+                "Cannot read the Cycles devices: the Cycles add-on's preferences are missing",
+            ));
+        }
+        let kind = blender_sys::rna::path_resolve(prefs.num, "compute_device_type", true)
+            .map_err(fail)?
+            .text()
+            .into_owned();
+        let items = blender_sys::rna::coll_items(devices.num, <[f64]>::to_vec).map_err(fail)?;
+        let mut enabled = Vec::new();
+        for item in items {
+            let field = |name: &str| blender_sys::rna::path_resolve(item, name, true).map_err(fail);
+            let used = field("use")?.num != 0.0;
+            let device_type = field("type")?.text().into_owned();
+            if used && device_type == kind {
+                enabled.push(field("id")?.text().into_owned());
+            }
+        }
+        enabled.sort();
+        Ok(json!({"compute_device_type": kind, "devices": enabled}))
+    })
+}
+
+/// Who renders in this process, for task recipe keys: Blender's GPU backend, vendor, device and
+/// driver version string, the Cycles devices ([`enabled_cycles_devices`]) and the driver and
+/// compute runtimes ([`ba_supervisor::driver::identity`]). Only a GPU renderer calls this: it
+/// reads the driver.
+pub fn renderer_identity(eng: &BlenderEngine) -> Result<Value, String> {
+    let info: Value = serde_json::from_str(&eng.gpu_info_json().map_err(|e| e.message)?)
+        .map_err(|e| format!("GPU info: {e}"))?;
+    Ok(json!({
+        "gpu": [info["backend"], info["vendor"], info["renderer"], info["version"]],
+        "cycles": enabled_cycles_devices().map_err(|e| e.message)?,
+        "driver": ba_supervisor::driver::identity()?,
+    }))
+}
+
 /// What decides where a Cycles render runs in this process, as the shim reports it: the
 /// add-on's compute device type ("NONE" = none resolved), `scene.cycles.device`, and how many
 /// devices of that type are switched on in the add-on's preferences.
@@ -1854,11 +1913,62 @@ fn rounded(v: f64, digits: i32) -> f64 {
 /// columns (shift and edge distance to whole px, a cell's match being accurate to about a
 /// quarter pixel; luma difference to 0.01).
 fn reference_json(r: &ba_imaging::align::ReferenceComparison) -> Value {
+    use ba_imaging::align::{Geometry, Residual};
+
     let px = |p: [f64; 2]| json!([rounded(p[0], 1), rounded(p[1], 1)]);
     let dist = |d: Option<f64>| d.map(|d| rounded(d, 1));
     let rgb = |c: [f64; 3]| json!(c.map(|v| rounded(v, 3)));
     let c = &r.comparison;
+    let g = &c.guide;
+    let mut guide = json!({
+        "geometry": g.geometry,
+        "inliers": g.inliers,
+        "target_luma": rounded(c.luma_mean[1], 4),
+        "residual": g.residual,
+        "mae8": rounded(g.mae8, 2),
+    });
+    if r.fit.aspect_differs {
+        guide["reference_crop"] = json!(r.fit.crop);
+    }
+    if let Some(overlap) = g.edge_overlap {
+        guide["edge_overlap"] = json!(rounded(overlap, 3));
+    }
+    if g.geometry == Geometry::Offset {
+        guide["if_camera"] = json!("camera.fit({reference,render,apply:true})");
+        guide["to_ref"] = json!({
+            "shift_px": px(c.transform.shift),
+            "scale": rounded(c.transform.scale, 4),
+            "cw_deg": rounded(c.transform.rotation_deg, 2),
+        });
+    } else if g.geometry == Geometry::Ambiguous
+        && matches!(g.residual, Residual::Mixed | Residual::Coherent)
+    {
+        guide["if_camera"] = json!("camera.fit({points,apply:true})");
+    }
+    if let Some(ev) = g.ev_approx {
+        guide["to_ref"]["ev_approx"] = json!(rounded(ev, 2));
+    }
+    if let Some(rgb) = g.cast_rgb8 {
+        guide["to_ref"]["cast_rgb8"] = json!(rgb);
+    }
+    if let Some(contrast) = g.contrast_x {
+        guide["to_ref"]["contrast_x"] = json!(rounded(contrast, 2));
+    }
+    if let Some(pair) = r.detail8 {
+        guide["detail8"] = json!(pair.map(|v| rounded(v, 2)));
+    }
+    if r.detail8.is_some() || g.residual == Residual::Fine {
+        guide["check"] = json!("samples vs texture");
+    }
+    if let Some(hot) = &g.hotspot {
+        guide["hotspot"] = json!({
+            "crop_px": hot.crop_px,
+            "mae8": rounded(hot.mae8, 2),
+            "to_ref_rgb8": hot.to_ref_rgb8,
+        });
+    }
     json!({
+        "guide": guide,
         "width": r.fit.source[0],
         "height": r.fit.source[1],
         "crop": r.fit.crop,
@@ -1985,6 +2095,96 @@ fn preview_of_file(
 // render.frame
 // --------------------------------------------------------------------------- //
 
+struct FrameFiles {
+    frame: i32,
+    format: String,
+    out: PathBuf,
+    reference: Option<PathBuf>,
+}
+
+/// PNG is written literally by Rust. Blender's still writer can expand
+/// frame markers in JPEG and EXR paths, bypassing our file identity check.
+pub(super) fn check_still_path(out: &Path, format: &str) -> Result<(), CommandError> {
+    if matches!(format, "JPEG" | "OPEN_EXR") && out.as_os_str().as_encoded_bytes().contains(&b'#') {
+        return Err(invalid(
+            "JPEG and EXR still paths cannot contain '#'.",
+            "Use a literal frame number or render.sequence.",
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the actual name, including directory and extension defaults.
+/// Check before leasing a renderer and again at the point of use. A file
+/// identity check handles symlinks, hard links and case-insensitive paths.
+fn frame_files(
+    ctx: &CommandContext<'_>,
+    params: &Value,
+    preview: bool,
+) -> Result<FrameFiles, CommandError> {
+    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(ctx.engine));
+    let format = match get_str(params, "file_format")? {
+        Some(format) => format.to_owned(),
+        None if preview => "PNG".into(),
+        None => rna_str(ctx.engine, "scene.render.image_settings.file_format")
+            .unwrap_or_else(|| "PNG".into()),
+    };
+    if !ALLOWED_FORMATS.contains(&format.as_str()) {
+        return Err(invalid(
+            format!("Unsupported file_format '{}'", format),
+            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
+        ));
+    }
+    let out = resolve_output(
+        get_out_param(params)?,
+        "frame",
+        frame,
+        &format,
+        &ctx.state.scratch_dir,
+    );
+    check_still_path(&out, &format)?;
+    let reference = get_str(params, "reference")?.map(abs_path);
+    if let Some(path) = &reference {
+        // Creating a missing `dir` can make `dir/../target` a live alias
+        // after the check. Only traverse `..` through existing directories.
+        if out
+            .ancestors()
+            .any(|dir| dir.ends_with("..") && !dir.is_dir())
+        {
+            return Err(invalid(
+                "Cannot check the reference through an unresolved '..' in the output path.",
+                "Use a direct path to a different output file.",
+            ));
+        }
+        let missing = |error: String| {
+            CommandError::new(ErrorCode::NotFound, format!("reference: {error}"))
+                .with_hint("Pass the path of a PNG or JPEG image to compare the render with.")
+        };
+        if path == &out
+            || (out
+                .try_exists()
+                .map_err(|e| io_err(e.to_string(), "Check the output path."))?
+                && ba_supervisor::liveness::locked_at(
+                    &std::fs::File::open(path)
+                        .map_err(|e| missing(format!("{}: {e}", path.display())))?,
+                    &out,
+                ))
+        {
+            return Err(invalid(
+                "The render output would overwrite its reference image.",
+                "Choose a different output path.",
+            ));
+        }
+        ba_imaging::image_dimensions(path).map_err(missing)?;
+    }
+    Ok(FrameFiles {
+        frame,
+        format,
+        out,
+        reference,
+    })
+}
+
 /// Render one frame at scene or per-call settings, or as a small fast preview (preset). PNG
 /// outputs are re-encoded from raw pixels so the preview and stats need no extra render; other
 /// formats are written by Blender directly.
@@ -1992,7 +2192,6 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
     let started = Instant::now();
     let eng = ctx.engine;
 
-    let frame = get_i32(params, "frame")?.unwrap_or_else(|| current_frame(eng));
     let preset = get_str(params, "preset")?.unwrap_or("scene");
     let simplify_override = get_i32(params, "simplify_subdiv")?;
     if let Some(simplify) = simplify_override {
@@ -2051,42 +2250,12 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         get_i32(params, "percentage")?.unwrap_or(if override_size { 100 } else { scene_pct });
     check_range("percentage", percentage, 1, PERCENTAGE_MAX)?;
 
-    let format = get_str(params, "file_format")?
-        .map(str::to_string)
-        .or_else(|| match preview {
-            Some(_) => None,
-            None => rna_str(eng, "scene.render.image_settings.file_format"),
-        })
-        .unwrap_or_else(|| "PNG".to_string());
-    if !ALLOWED_FORMATS.contains(&format.as_str()) {
-        return Err(invalid(
-            format!("Unsupported file_format '{}'", format),
-            format!("Pass file_format, one of: {}.", ALLOWED_FORMATS.join(", ")),
-        ));
-    }
-
-    let out = resolve_output(
-        get_out_param(params)?,
-        "frame",
+    let FrameFiles {
         frame,
-        &format,
-        &ctx.state.scratch_dir,
-    );
-    ensure_parent(&out)?;
-    // Read before rendering, so a bad reference costs no render.
-    let reference = get_str(params, "reference")?
-        .map(|raw| {
-            let path = abs_path(raw);
-            ba_imaging::image_dimensions(&path)
-                .map(|_| path)
-                .map_err(|e| {
-                    CommandError::new(ErrorCode::NotFound, format!("reference: {e}")).with_hint(
-                        "Pass the path of a PNG or JPEG image to compare the render with.",
-                    )
-                })
-        })
-        .transpose()?;
-
+        format,
+        out,
+        reference,
+    } = frame_files(ctx, params, preview.is_some())?;
     ensure_cycles_default_device(ctx, engine)?;
     let engine_source = if preview.is_some() {
         format!("preset {preset}")
@@ -2106,8 +2275,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         Some("RGBA") => ba_imaging::PngChannels::Rgba,
         _ => ba_imaging::PngChannels::Rgb,
     };
-    let alpha = channels == ba_imaging::PngChannels::Rgba;
-    let (width_px, height_px, render_ms, bytes, stats, mut picture, display) = if format == "PNG" {
+    let attach = get_str(params, "attach")?.unwrap_or("full");
+    ensure_parent(&out)?;
+    let (image, render_ms, bytes, encoded) = if format == "PNG" {
         let (image, res) = render_frame_rgba(
             eng,
             engine,
@@ -2119,37 +2289,9 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
             simplify,
             &ctx.state.scratch_dir,
         )?;
-        // Rendered: the PNG encode, the statistics and the preview need no GPU. The file is
-        // encoded as it is written, so the encoded frame is never held in memory too.
         super::gpu::release_slot();
         let (bytes, png) = image.write_png(&out, channels)?;
-        // The PNG is lossless. Measure exactly the channels that went into it.
-        let stats = image.stats_json(channels)?;
-        let picture = if let Some(png) = png
-            && ba_imaging::reaches_model_unchanged(
-                "image/png",
-                image.width,
-                image.height,
-                bytes,
-                alpha && ba_imaging::is_transparent(image.width, image.height, &image.data),
-            ) {
-            preview_file(ctx, &out, "image/png", (image.width, image.height), &png)?
-        } else {
-            write_preview(
-                ctx,
-                &out,
-                ba_imaging::model_image_rgba8(image.width, image.height, &image.data, alpha),
-            )?
-        };
-        (
-            image.width as i32,
-            image.height as i32,
-            res.render_ms,
-            bytes,
-            stats,
-            picture,
-            Some(image),
-        )
+        (image, res.render_ms, bytes, png)
     } else {
         let guard = SceneFormatGuard::capture(eng);
         set_format(eng, &format)?;
@@ -2157,94 +2299,114 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         let res = render_frame_raw(
             eng, engine, frame, width, height, percentage, samples, simplify, -1, &out,
         )?;
-        // OPEN_EXR holds scene-linear floats no model can read: its picture is the render result
-        // the file was written from, colour-managed as Blender saves a PNG of it (the scene's
-        // view transform, look, exposure, gamma and display), with no second render.
-        let display = if format == "JPEG" {
-            None
-        } else {
+        // EXR is scene-linear. Read back the colour-managed display before
+        // dropping the overrides; for JPEG measure the bytes Blender wrote.
+        let display = if format == "OPEN_EXR" {
             let (rgba, w, h) = eng.render_result_rgba().map_err(map_err)?;
             Some(RgbaImage {
                 width: w.max(0) as u32,
                 height: h.max(0) as u32,
                 data: rgba,
             })
+        } else {
+            None
         };
         drop(guard);
         super::gpu::release_slot();
-        let bytes = std::fs::metadata(&out)
-            .map_err(|e| {
-                io_err(
-                    format!("Blender did not write {}: {}", out.display(), e),
-                    "Check that the output directory is writable.",
-                )
-            })?
-            .len();
-        let (stats, picture) = match &display {
-            None => (
-                image_stats_json(&out)?,
-                preview_of_file(ctx, &out, "image/jpeg", bytes)?,
-            ),
-            Some(image) => (
-                image.stats_json(if alpha {
-                    ba_imaging::PngChannels::Rgba
-                } else {
-                    ba_imaging::PngChannels::Rgb
-                })?,
-                write_preview(
-                    ctx,
-                    &out,
-                    ba_imaging::model_image_rgba8(image.width, image.height, &image.data, alpha),
-                )?,
-            ),
+        let missing = |e| {
+            io_err(
+                format!("Blender did not write {}: {e}", out.display()),
+                "Check that the output directory is writable.",
+            )
         };
-        (
-            res.width,
-            res.height,
-            res.render_ms,
-            bytes,
-            stats,
-            picture,
-            display,
-        )
+        if let Some(image) = display {
+            let bytes = std::fs::metadata(&out).map_err(missing)?.len();
+            (image, res.render_ms, bytes, None)
+        } else {
+            let jpeg = std::fs::read(&out).map_err(missing)?;
+            let (width, height, data) = ba_imaging::decode_rgba8(&jpeg)
+                .map_err(|e| io_err(format!("Could not read the render: {e}"), ""))?;
+            (
+                RgbaImage {
+                    width,
+                    height,
+                    data,
+                },
+                res.render_ms,
+                jpeg.len() as u64,
+                Some(jpeg),
+            )
+        }
     };
-    // With a reference, the picture is the comparison composite and the numbers come along.
-    let reference_report = match &reference {
-        None => None,
-        Some(path) => {
-            let pixels = match display {
-                Some(image) => image,
-                None => {
-                    let encoded = std::fs::read(&out).map_err(|e| {
-                        io_err(format!("Could not read {}: {e}", out.display()), "")
-                    })?;
-                    let (width, height, data) = ba_imaging::decode_rgba8(&encoded)
-                        .map_err(|e| io_err(format!("Could not read the render: {e}"), ""))?;
-                    RgbaImage {
-                        width,
-                        height,
-                        data,
-                    }
-                }
-            };
-            let compared = ba_imaging::align::compare_with_reference(
-                pixels.width,
-                pixels.height,
-                &pixels.data,
+
+    // Always measure against the full display image. Encode only the one
+    // picture going back to the caller; a numeric trial makes no preview.
+    let (width_px, height_px) = (image.width, image.height);
+    let channels = match format.as_str() {
+        "JPEG" => ba_imaging::PngChannels::Rgb,
+        "OPEN_EXR" if channels == ba_imaging::PngChannels::Grey => ba_imaging::PngChannels::Rgb,
+        _ => channels,
+    };
+    let alpha = channels == ba_imaging::PngChannels::Rgba;
+    let stats = image.stats_json(channels)?;
+    let compared = reference
+        .as_deref()
+        .map(|path| {
+            ba_imaging::align::compare_with_reference(
+                width_px,
+                height_px,
+                &image.data,
                 alpha,
                 path,
+                attach == "full",
             )
             .map_err(|e| {
                 CommandError::new(ErrorCode::ValidationError, format!("reference: {e}"))
                     .with_hint("Pass a PNG or JPEG image.")
-            })?;
-            picture = write_preview(
-                ctx,
-                &out.with_extension("reference"),
-                ba_imaging::model_image_rgb8(&compared.composite),
-            )?;
-            Some(reference_json(&compared))
-        }
+            })
+        })
+        .transpose()?;
+    let edge = if attach == "small" {
+        512
+    } else {
+        ba_imaging::MODEL_IMAGE_MAX_EDGE
+    };
+    let mime = if format == "JPEG" {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    let picture = if attach == "none" {
+        None
+    } else if let Some(composite) = compared.as_ref().and_then(|r| r.composite.as_ref()) {
+        Some(write_preview(
+            ctx,
+            &out,
+            ba_imaging::model_image_rgb8(composite),
+        )?)
+    } else if let Some(encoded) = encoded
+        && width_px.max(height_px) <= edge
+        && ba_imaging::reaches_model_unchanged(
+            mime,
+            width_px,
+            height_px,
+            bytes,
+            alpha && ba_imaging::is_transparent(width_px, height_px, &image.data),
+        )
+    {
+        Some(preview_file(
+            ctx,
+            &out,
+            mime,
+            (width_px, height_px),
+            &encoded,
+        )?)
+    } else {
+        Some(write_preview(
+            ctx,
+            &out,
+            ba_imaging::model_image_rgba8_capped(width_px, height_px, &image.data, alpha, edge),
+        )?)
     };
     let engine_name = engine
         .map(str::to_string)
@@ -2273,11 +2435,13 @@ pub fn handle_frame(ctx: &mut CommandContext<'_>, params: &Value) -> Result<Valu
         "camera": camera_name,
         "camera_source": camera_source,
         "stats": stats,
-        "preview": picture,
         "warnings": cpu_warning.into_iter().collect::<Vec<_>>(),
     });
-    if let Some(report) = reference_report {
-        result["reference"] = report;
+    if let Some(picture) = picture {
+        result["preview"] = picture;
+    }
+    if let Some(compared) = compared {
+        result["reference"] = reference_json(&compared);
     }
     // Samples rendered with: the override (or the preset's 4), else the scene's own.
     let samples_used = match engine_name.as_str() {
@@ -4263,6 +4427,12 @@ fn dispatch(
                 && p["preset"].is_null()
                 && sheet_preview(ctx.engine, p)?)
         {
+            if matches!(op, Operation::Frame)
+                && (p["reference"].is_string()
+                    || p["path"].as_str().is_some_and(|s| s.contains('#')))
+            {
+                frame_files(ctx, p, preview)?;
+            }
             return render_executor::dispatch(ctx, op, p);
         }
     }

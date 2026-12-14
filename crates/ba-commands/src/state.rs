@@ -25,6 +25,9 @@ pub struct SnapshotMeta {
     /// Hash of every datablock in the snapshot's uncompressed .blend, keyed by ID code and
     /// name (crate::blend_digest::digest_blend_ids).
     pub id_digest: BTreeMap<(String, String), u64>,
+    /// The file journal's next sequence number when the snapshot was saved: its restore point for
+    /// the files Baku wrote (crate::file_rollback).
+    pub file_seq: u64,
 }
 
 pub struct SessionState {
@@ -33,6 +36,10 @@ pub struct SessionState {
     pub session_id: String,
     pub started_at: Instant,
     pub scratch_dir: PathBuf,
+    /// Staged post renders share a single review slot despite their fresh
+    /// output names. Ordinary renders keep their own per-output slots.
+    #[cfg(feature = "script")]
+    pub(crate) post_preview: Option<PathBuf>,
     /// This process's ownership of `scratch_dir`; None when the dir could not be made (the commands
     /// that write there report it).
     scratch_owner: Option<OwnedDir>,
@@ -51,6 +58,11 @@ pub struct SessionState {
     pub shot_tiles: crate::shots::TileCache,
     /// Depsgraph evaluation left for the next command that needs it (see `eval`).
     pub eval_pending: Option<crate::eval::Pending>,
+    /// The files Baku wrote since the oldest restore point, and what they held before
+    /// (crate::file_rollback).
+    pub files: crate::file_rollback::FileJournal,
+    /// The running atomic script.run's restore point for files.
+    pub file_run: Option<u64>,
 }
 
 /// This process's own dir for `session_id` in `scratch`: `<scratch>/<session>-<pid>`. It holds
@@ -81,6 +93,8 @@ impl SessionState {
             session_id,
             started_at: Instant::now(),
             scratch_dir,
+            #[cfg(feature = "script")]
+            post_preview: None,
             scratch_owner,
             producer_generation: std::hash::BuildHasher::hash_one(
                 &std::hash::RandomState::new(),
@@ -98,7 +112,98 @@ impl SessionState {
             oracle_cache: None,
             shot_tiles: Default::default(),
             eval_pending: None,
+            files: Default::default(),
+            file_run: None,
         }
+    }
+
+    /// The directory of the kept file states.
+    pub fn file_store(&self) -> PathBuf {
+        self.scratch_dir.join(crate::file_rollback::STORE_DIR)
+    }
+
+    /// The latest restore point for files (a snapshot or the running atomic script.run).
+    pub fn latest_file_point(&self) -> Option<u64> {
+        self.snapshots
+            .values()
+            .map(|s| s.file_seq)
+            .chain(self.file_run)
+            .max()
+    }
+
+    /// Before Baku writes `path`: keep what the file holds when a restore point needs it (see
+    /// crate::file_rollback). Err (nothing touched) when the running atomic run needs it and it
+    /// cannot be kept. Ok(Some(key)): call [`Self::after_file_write`] with the key once the write
+    /// is done or failed. Without a restore point nothing is looked at.
+    pub fn before_file_write(
+        &mut self,
+        path: &Path,
+        cap: u64,
+    ) -> Result<Option<PathBuf>, ba_protocol::CommandError> {
+        let Some(point) = self.latest_file_point() else {
+            return Ok(None);
+        };
+        let refuse = self.file_run.is_some();
+        let key = match crate::file_rollback::file_key(path) {
+            Ok(key) => key,
+            Err(reason) if refuse => {
+                return Err(ba_protocol::CommandError::new(
+                    ba_protocol::ErrorCode::InvalidState,
+                    format!("Did not write '{}': {reason}", path.display()),
+                )
+                .with_hint("Write to a path that resolves, or pass script.run atomic: false."));
+            }
+            Err(_) => return Ok(None),
+        };
+        let store = self.file_store();
+        let key = self.files.before_write(&store, &key, point, refuse, cap)?;
+        Ok(Some(key))
+    }
+
+    pub fn after_file_write(&mut self, key: &Path) {
+        self.files.after_write(key);
+    }
+
+    /// Decide how to put the files Baku wrote since `point` back (keeping what they hold now);
+    /// [`Self::apply_files`] writes it. `remove_new`: remove files made since the point (a failed
+    /// atomic run) rather than keep them (snapshot.restore). `refuse`: fail if a state cannot be
+    /// kept, before anything is touched.
+    pub fn plan_files(
+        &mut self,
+        point: u64,
+        cap: u64,
+        remove_new: bool,
+        refuse: bool,
+    ) -> Result<crate::file_rollback::Plan, ba_protocol::CommandError> {
+        if !self.files.touched_since(point) && !self.files.has_stuck() {
+            return Ok(Default::default());
+        }
+        let store = self.file_store();
+        let latest = self.latest_file_point().unwrap_or(point).max(point);
+        self.files
+            .plan(&store, point, latest, remove_new, refuse, cap)
+    }
+
+    pub fn apply_files(
+        &mut self,
+        plan: crate::file_rollback::Plan,
+    ) -> crate::file_rollback::Restored {
+        let store = self.file_store();
+        self.files.apply(&store, plan)
+    }
+    /// Drop the kept file states no snapshot or running atomic run can need.
+    pub fn forget_files(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        let store = self.file_store();
+        let oldest = self
+            .snapshots
+            .values()
+            .map(|s| s.file_seq)
+            .chain(self.file_run)
+            .min();
+        self.files.forget_before(&store, oldest);
     }
 
     /// Copy every snapshot blob into `dir/snapshots` and return the manifest the caller stores in
@@ -168,7 +273,18 @@ impl SessionState {
                 "bytes": snapshot.bytes,
                 "objects": snapshot.objects,
                 "digest": digest_rows(&snapshot.id_digest),
+                "file_seq": snapshot.file_seq,
             }));
+        }
+        // The kept file states the snapshots can still restore, beside their blobs.
+        let blobs_dir = blobs.with_file_name(crate::file_rollback::STORE_DIR);
+        for hash in self.files.blobs() {
+            std::fs::create_dir_all(&blobs_dir)
+                .map_err(|e| format!("create {}: {e}", blobs_dir.display()))?;
+            let to = blobs_dir.join(&hash);
+            std::fs::copy(self.file_store().join(&hash), &to)
+                .map_err(|e| format!("copy kept file state {hash}: {e}"))?;
+            written.push(to);
         }
         Ok(json!({
             "format": SNAPSHOTS_FORMAT,
@@ -178,6 +294,7 @@ impl SessionState {
             "seq": self.snapshot_seq,
             "snapshots": rows,
             "pinned": pinned,
+            "files": serde_json::to_value(&self.files).map_err(|e| e.to_string())?,
         }))
     }
 
@@ -262,6 +379,8 @@ impl SessionState {
                 bytes: row.get("bytes").and_then(Value::as_u64).unwrap_or(0),
                 objects: row.get("objects").and_then(Value::as_u64).unwrap_or(0) as usize,
                 id_digest: digest_from_rows(&name, row.get("digest"))?,
+                // A park from a build without file rollback: the journal starts empty, at 0.
+                file_seq: row.get("file_seq").and_then(Value::as_u64).unwrap_or(0),
             };
             loaded.push((snapshot, source));
         }
@@ -314,6 +433,31 @@ impl SessionState {
             }
         };
         let _ = std::fs::remove_dir_all(&stage);
+
+        // The kept file states, into this process's store.
+        let files: crate::file_rollback::FileJournal = match meta.get("files") {
+            Some(files) => serde_json::from_value(files.clone())
+                .map_err(|e| format!("snapshot manifest files: {e}"))?,
+            None => Default::default(),
+        };
+        let from = blobs.with_file_name(crate::file_rollback::STORE_DIR);
+        let store = self.file_store();
+        let mut copied = Vec::new();
+        let carried = files.blobs().into_iter().try_for_each(|hash| {
+            std::fs::create_dir_all(&store)
+                .map_err(|e| format!("create {}: {e}", store.display()))?;
+            std::fs::copy(from.join(&hash), store.join(&hash))
+                .map_err(|e| format!("copy kept file state {hash}: {e}"))?;
+            copied.push(store.join(&hash));
+            Ok::<(), String>(())
+        });
+        if let Err(error) = carried {
+            for path in copied.iter().chain(&paths) {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        self.files = files;
 
         let mut snapshots = BTreeMap::new();
         for ((snapshot, _), path) in loaded.into_iter().zip(paths) {
@@ -385,11 +529,13 @@ impl SessionState {
         self.snapshot_order.clear();
         self.current_snapshot = None;
         self.snapshot_seq = 0;
+        self.forget_files();
     }
 }
 
 impl Drop for SessionState {
     fn drop(&mut self) {
+        self.files.end_session();
         // The session ends with this process: the snapshot dirs its crashed predecessors
         // left for recovery go too, then its own (dropping its owner).
         remove_other_session_dirs(&self.session_id, &self.scratch_dir);
@@ -667,6 +813,7 @@ mod tests {
             bytes: bytes.len() as u64,
             objects: 2,
             id_digest,
+            file_seq: 0,
         }
     }
 
@@ -755,6 +902,39 @@ mod tests {
         );
     }
 
+    /// A park written before file rollback (a manifest with no files and snapshots with no
+    /// file_seq) loads: the journal starts empty, each snapshot's restore point at 0.
+    #[test]
+    fn a_park_from_before_file_rollback_loads_with_an_empty_journal() {
+        let source_root = TempDir::new("snap-old-src");
+        let target_root = TempDir::new("snap-old-dst");
+        let session = "teartest-snapshot-old-park";
+        let mut state = state_in(source_root.path(), session);
+        let meta = snapshot(
+            &state,
+            "snap-0001",
+            b"BLENDER-old",
+            None,
+            "",
+            BTreeMap::new(),
+        );
+        state.snapshots.insert(meta.name.clone(), meta);
+        state.snapshot_order = vec!["snap-0001".to_string()];
+        let checkpoint = source_root.path().join("logical/checkpoints/1");
+        let mut manifest = state.save_snapshots(&checkpoint).expect("save snapshots");
+        // What dev's format wrote: no files, no file_seq.
+        manifest.as_object_mut().unwrap().remove("files");
+        for row in manifest["snapshots"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("file_seq");
+        }
+        let mut restored = state_in(target_root.path(), session);
+        restored
+            .load_snapshots(&checkpoint, &manifest)
+            .expect("an old park loads");
+        assert_eq!(restored.snapshots["snap-0001"].file_seq, 0);
+        assert!(restored.files.is_empty() && restored.files.next_seq() == 0);
+    }
+
     #[test]
     fn a_snapshot_named_scene_does_not_overwrite_the_live_scene() {
         let source_root = TempDir::new("snap-scene-src");
@@ -814,6 +994,7 @@ mod tests {
                 bytes: 7,
                 objects: 0,
                 id_digest: BTreeMap::new(),
+                file_seq: 0,
             },
         );
         state.snapshot_order = vec!["snap-0001".to_string()];

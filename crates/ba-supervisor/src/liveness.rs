@@ -30,7 +30,9 @@ pub use unix::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{LifeLock, OwnedDir, dir_owned, locked_at, probe, remove_unowned_dir, signal};
+pub use windows::{
+    LifeLock, OwnedDir, dir_owned, link_count, locked_at, probe, remove_unowned_dir, signal,
+};
 #[cfg(windows)]
 pub(crate) use windows::{cpu_time, lock_range, unlock_range};
 

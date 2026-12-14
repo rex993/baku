@@ -18,7 +18,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// `%TEMP%\ba-<tag>-<pid>-<n>` on Windows.
 pub fn root(tag: &str) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let base = ba_protocol::transport::test_root();
+    let base = ba_test_support::test_root();
     let dir = base.join(format!("ba-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create the test's folder");

@@ -100,6 +100,10 @@ pub fn remember_init_error(message: impl Into<String>) {
 static RENDERER: Mutex<Option<Value>> = Mutex::new(None);
 
 pub fn renderer_state(mut state: Value, pid: Option<u32>) {
+    // The renderer's identity keys task recipes (render_executor::identity), not this report.
+    if let Some(map) = state.as_object_mut() {
+        map.remove("identity");
+    }
     state["worker_pid"] = json!(pid);
     state["authoring_enabled"] = json!(false);
     if !state["reason"].is_string() {

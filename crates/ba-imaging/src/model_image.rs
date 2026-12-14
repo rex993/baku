@@ -107,6 +107,18 @@ pub fn model_image_rgba8(
     rgba: &[u8],
     alpha: bool,
 ) -> Result<ModelImage, String> {
+    model_image_rgba8_capped(width, height, rgba, alpha, MODEL_IMAGE_MAX_EDGE)
+}
+
+/// A smaller visual check, made directly from the display pixels. Do not
+/// downsample an already encoded preview, or an image can be lossy twice.
+pub fn model_image_rgba8_capped(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    alpha: bool,
+    edge: u32,
+) -> Result<ModelImage, String> {
     let src = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, rgba).ok_or_else(
         || {
             format!(
@@ -115,7 +127,7 @@ pub fn model_image_rgba8(
             )
         },
     )?;
-    let (w, h) = model_image_size(width, height);
+    let (w, h) = fitted(width, height, edge.clamp(1, MODEL_IMAGE_MAX_EDGE));
     let img = if (w, h) == (width, height) {
         RgbaImage::from_raw(width, height, rgba.to_vec()).expect("validated pixels")
     } else {

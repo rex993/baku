@@ -22,7 +22,8 @@
 
 use ba_protocol::config::{
     DEFAULT_GPU_SLOTS, DEFAULT_SCRIPT_MAX_SOURCE_BYTES, DEFAULT_SHADER_CACHE_SIZE,
-    MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING, PARKED_TTL_SECS_CEILING,
+    FILE_ROLLBACK_MAX_BYTES_CEILING, MAX_GPU_SESSIONS_CEILING, MAX_PARKED_BYTES_CEILING,
+    PARKED_TTL_SECS_CEILING,
 };
 use ba_protocol::{BaConfig, ConfigError, ENV_OVERRIDES, GpuMode};
 use serde_json::{Map, Value};
@@ -39,7 +40,7 @@ struct TempDir(PathBuf);
 impl TempDir {
     fn new(tag: &str) -> Self {
         let nonce = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-        let path = ba_protocol::transport::test_root().join(format!(
+        let path = ba_test_support::test_root().join(format!(
             "ba-tear-pbt-cfg-{tag}-{}-{nonce}",
             std::process::id()
         ));
@@ -405,7 +406,10 @@ fn config_gen() -> Gen<BaConfig> {
             r#gen::u64_range(0..=MAX_PARKED_BYTES_CEILING),
             r#gen::u64_range(0..=PARKED_TTL_SECS_CEILING),
         )),
-        r#gen::bool(),
+        r#gen::tuple((
+            r#gen::bool(),
+            r#gen::u64_range(0..=FILE_ROLLBACK_MAX_BYTES_CEILING),
+        )),
     ))
     .map(
         |(
@@ -414,7 +418,7 @@ fn config_gen() -> Gen<BaConfig> {
             (shader_cache_size, gpu_slots, gpu_min_free_mib, gpu_slot_prefix),
             (gpu_slots_for_cpu_renders, priority, script_max_source_bytes, script_module_paths),
             (max_gpu_sessions, max_parked_bytes, parked_ttl_secs),
-            tasks,
+            (tasks, file_rollback_max_bytes),
         )| BaConfig {
             max_gpu_sessions: max_gpu_sessions as usize,
             max_parked_bytes,
@@ -439,6 +443,7 @@ fn config_gen() -> Gen<BaConfig> {
                 .collect(),
             script_max_source_bytes,
             script_module_paths,
+            file_rollback_max_bytes,
             tasks,
         },
     )

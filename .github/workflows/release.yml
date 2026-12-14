@@ -12,17 +12,18 @@ name: Release
 #   without secrets.
 # - sign-macos, sign-windows and publish run in the release environment (dev only). They check out only
 #   .github/release/, verify every artifact's SHA256SUMS digest, treat artifacts as data, and pass
-#   AWS credentials as step outputs only to .github/release/with-secrets.sh. They use no cache.
+#   AWS credentials as step outputs only to .github/release/with-secrets.sh.
 # - No secrets live in GitHub Actions: Apple signing credentials come from shared/* and the
 #   ed25519 release key from baku/release/RELEASE_SIGNING_KEY in AWS Secrets Manager.
 #
 # Two differences from Hex and Darkline:
 # - Nothing runs on push: dev builds are dispatched too (channel dev), never cut on every push to
 #   dev.
-# - The build jobs are cached, since a cold Blender library build is the bulk of a run: the
-#   installed library (keyed on everything that makes it), ccache for its C/C++ objects (Linux and
-#   macOS), and rust-cache. Only this workflow writes these caches, and it runs only on dev, so no pull
-#   request's cache reaches a release. The release-environment jobs restore no cache.
+# - No job restores or saves any cache: every build compiles the Blender library and Baku from
+#   the pinned sources, which makes a run slower. Blacksmith's transparent cache, which backs
+#   actions/cache on its runners, is shared by every ref of the repository, unlike GitHub's
+#   branch-scoped cache, so any branch can write an entry, even one pushed with a copy of this
+#   workflow, and a release would restore it and sign it (security finding #1842).
 #
 # Channels (.github/release/plan.sh), each a dispatch from dev:
 # - check: builds, signs and verifies as dev, assembles the release files, publishes nothing; its
@@ -62,8 +63,6 @@ defaults:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # Bumped by hand to drop every lib and ccache entry.
-  LIB_CACHE_VERSION: "1"
 
 jobs:
   plan:
@@ -116,18 +115,14 @@ jobs:
       PLATFORM: linux-x64
       BAKU_LIB_DIR: /opt/baku-lib
       BA_CI_SRC: /opt/src
-      CCACHE_DIR: /opt/ccache
-      CCACHE_MAXSIZE: 2500M
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
-      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
     steps:
       - name: Install the build tools
         run: |
           dnf -y -q install dnf-plugins-core epel-release
           dnf config-manager --set-enabled powertools
-          dnf -y -q install gcc-toolset-14 lld git git-lfs ninja-build cmake ccache zstd xz patch \
+          dnf -y -q install gcc-toolset-14 lld git git-lfs ninja-build cmake zstd xz patch \
             which findutils diffutils file jq tar curl
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -136,53 +131,17 @@ jobs:
       # The build stamps the commit (ba --version) with git, which refuses a checkout another
       # user owns.
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - &lib-key
-        id: key
-        name: Lib cache key
-        env:
-          LIB_HASH: ${{ hashFiles('tools/build-blender.sh', 'tools/ci-build-lib.sh', 'tools/fetch-cycles-kernels.sh', 'patches/**') }}
-        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH" >> "$GITHUB_OUTPUT"
-      - id: lib
-        name: Restore the lib
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}-rocky8
-      - name: Restore ccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-${{ steps.key.outputs.key }}
-          restore-keys: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-
       - name: Build the lib
-        if: steps.lib.outputs.cache-hit != 'true'
         run: |
           source /opt/rh/gcc-toolset-14/enable
-          ccache -z
           start=$(date +%s)
-          CCACHE=ccache tools/ci-build-lib.sh "$BAKU_LIB_DIR"
+          tools/ci-build-lib.sh "$BAKU_LIB_DIR"
           echo "Lib built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
-          ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
-      - name: Save the lib
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - &rust
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}-rocky8
-      - name: Save ccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-rocky8-${{ steps.key.outputs.key }}
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: rocky8
+          toolchain: 1.100.1
       - name: Build and pack
         run: |
           source /opt/rh/gcc-toolset-14/enable
@@ -203,59 +162,21 @@ jobs:
       PLATFORM: darwin-arm64
       BAKU_LIB_DIR: /Users/runner/baku-lib
       BA_CI_SRC: /Users/runner/baku-src
-      CCACHE_DIR: /Users/runner/ccache
-      CCACHE_MAXSIZE: 2500M
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime,clang_index_store,system_headers
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
-      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - *lib-key
-      - id: lib
-        name: Restore the lib
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}-macos26
-      - name: Restore ccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-${{ steps.key.outputs.key }}
-          restore-keys: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-
       - name: Build the lib
-        if: steps.lib.outputs.cache-hit != 'true'
         run: |
-          brew install --quiet ninja ccache git-lfs cmake
-          ccache -z
+          brew install --quiet ninja git-lfs cmake
           start=$(date +%s)
-          CCACHE=ccache tools/ci-build-lib.sh "$BAKU_LIB_DIR"
+          tools/ci-build-lib.sh "$BAKU_LIB_DIR"
           echo "Lib built in $(( $(date +%s) - start )) s." | tee -a "$GITHUB_STEP_SUMMARY"
-          ccache -s | tee -a "$GITHUB_STEP_SUMMARY"
           rm -rf "$BA_CI_SRC"
-      - name: Save the lib
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}-macos26
-      - name: Save ccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.CCACHE_DIR }}
-          key: baku-ccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-macos26-${{ steps.key.outputs.key }}
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: macos26
+      - *rust
       - name: Build and pack
         run: tools/release-build.sh "$RUNNER_TEMP/dist"
       - id: upload
@@ -265,7 +186,7 @@ jobs:
           path: ${{ runner.temp }}/dist
 
   # x64 MSVC (VS 2022) with Ninja, as tools/build-blender.ps1 and tools/release-build.ps1 build it
-  # (tools/windows.md). The lib is cached like the others; the stage goes to sign-windows unsigned,
+  # (tools/windows.md). The stage goes to sign-windows unsigned,
   # and pack-windows zips it once ba.exe, ba-daemon.exe and baku.dll are signed.
   build-windows-x64:
     name: Build Windows x64
@@ -277,119 +198,28 @@ jobs:
       PLATFORM: windows-x64
       BAKU_LIB_DIR: C:\blib
       BLENDER_SRC_ROOT: C:\bsrc
-      # The precompiled libraries outside the source tree, so they cache on their own.
       BLENDER_LIBDIR: C:\bdeps\lib-windows_x64
-      BAKU_SCCACHE: "1"
-      SCCACHE_DIR: C:\sccache
-      SCCACHE_CACHE_SIZE: 4G
-      SCCACHE_IDLE_TIMEOUT: "0"
     outputs:
       digest: ${{ steps.upload.outputs.digest }}
-      lib-cache: ${{ steps.lib.outputs.cache-hit == 'true' && 'hit' || 'miss' }}
     steps:
-      # The patch's hash names the lib, so it must check out byte for byte.
+      # The patch's hash is built into the lib, so it must check out byte for byte.
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - id: key
-        name: Lib cache key
-        env:
-          LIB_HASH: ${{ hashFiles('patches/**', 'tools/build-blender.ps1', 'tools/msvc.ps1') }}
-        run: echo "key=baku-lib-$PLATFORM-v$LIB_CACHE_VERSION-$LIB_HASH-vs2022" >> "$GITHUB_OUTPUT"
-      - id: lib
-        name: Restore the lib
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}
-      # On a miss, everything that makes the lib: the pinned sources (Blender v5.3.0 without the
-      # patch, its precompiled libraries' git objects, OptiX headers and the official Windows
-      # build's kernels), keyed on their pins, and sccache's objects, keyed like the lib.
-      - id: deps
-        name: Restore the sources
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            C:\bsrc\blender
-            C:\bsrc\optix-dev
-            C:\bsrc\blender-portable
-            C:\bdeps\lib-windows_x64\.git
-          key: baku-sources-windows-x64-v1-02f0899d-4d047821-50021ea0-3ac567a6
-      - name: Restore sccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-${{ steps.key.outputs.key }}
-          restore-keys: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-
       - name: Build the lib
-        if: steps.lib.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          # sccache 0.21.0, checked against its release's SHA-256.
-          $zip = "$env:RUNNER_TEMP\sccache.zip"
-          curl.exe -fsSL --retry 3 -o $zip https://github.com/mozilla/sccache/releases/download/v0.21.0/sccache-v0.21.0-x86_64-pc-windows-msvc.zip
-          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '1A2B19E68170CE500784A9D252C2A63EECA37FE5649BCCB6A6BC681072241A34') { throw 'sccache checksum mismatch' }
-          Expand-Archive -LiteralPath $zip -DestinationPath "$env:RUNNER_TEMP\sccache"
-          $env:Path = "$env:RUNNER_TEMP\sccache\sccache-v0.21.0-x86_64-pc-windows-msvc;$env:Path"
-          # Restored precompiled libraries are only their git objects: check the files out.
-          if (Test-Path C:\bdeps\lib-windows_x64\.git) {
-            $env:GIT_LFS_SKIP_SMUDGE = '1'
-            git -C C:\bdeps\lib-windows_x64 checkout -f -q HEAD -- .
-            if ($LASTEXITCODE) { throw 'precompiled libraries checkout failed' }
-            Remove-Item Env:GIT_LFS_SKIP_SMUDGE
-          }
-          sccache --start-server
-          sccache --zero-stats
           $start = Get-Date
           .\tools\build-blender.ps1 -Jobs ([Environment]::ProcessorCount)
           if ($LASTEXITCODE) { throw "build-blender.ps1 failed ($LASTEXITCODE)" }
           "Lib built in $([int]((Get-Date) - $start).TotalSeconds) s." | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-          sccache --show-stats | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-          sccache --stop-server
-          # The source tree goes back to v5.3.0 as cloned, so its cache never holds a patch.
-          git -C C:\bsrc\blender checkout -f -q HEAD -- .
-          git -C C:\bsrc\blender clean -fdq
-          foreach ($dir in 'C:\bsrc\blender', 'C:\bdeps\lib-windows_x64\.git', 'C:\bsrc\blender-portable', $env:SCCACHE_DIR, $env:BAKU_LIB_DIR) {
-            $size = (Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
-            '{0}: {1:N2} GB' -f $dir, ($size / 1GB) | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-          }
-      - name: Save the lib
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.BAKU_LIB_DIR }}
-          key: ${{ steps.key.outputs.key }}
-      - name: Save the sources
-        if: steps.lib.outputs.cache-hit != 'true' && steps.deps.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            C:\bsrc\blender
-            C:\bsrc\optix-dev
-            C:\bsrc\blender-portable
-            C:\bdeps\lib-windows_x64\.git
-          key: baku-sources-windows-x64-v1-02f0899d-4d047821-50021ea0-3ac567a6
-      - name: Save sccache
-        if: steps.lib.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.SCCACHE_DIR }}
-          key: baku-sccache-${{ env.PLATFORM }}-v${{ env.LIB_CACHE_VERSION }}-${{ steps.key.outputs.key }}
       # The sources and build tree: free the disk for the Rust build.
       - name: Free the disk
-        if: steps.lib.outputs.cache-hit != 'true'
         shell: pwsh
-        run: Remove-Item -Recurse -Force C:\bsrc, C:\bdeps, $env:SCCACHE_DIR -ErrorAction SilentlyContinue
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: windows2025
+        run: Remove-Item -Recurse -Force C:\bsrc, C:\bdeps -ErrorAction SilentlyContinue
+      - *rust
       - name: Build and stage
         shell: pwsh
         run: |
@@ -742,7 +572,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-  # ---- Publish: release environment; only .github/release/ is checked out -----
+  # ---- Publish: release environment; only .github/release/ and changelog/ are checked out
 
   # The only job that publishes: to the release service (its OIDC token is the credential) and,
   # for stable, to GitHub Releases, whose publishing creates the tag v<version> on the released
@@ -767,7 +597,17 @@ jobs:
       NOTES_URL: ${{ needs.plan.outputs.notes-url }}
       PLATFORMS: ${{ format('linux-x64{0}{1}', needs.sign-macos.outputs.signed == 'true' && ' darwin-arm64' || '', needs.sign-windows.outputs.signed == 'true' && ' windows-x64' || '') }}
     steps:
-      - *checkout-release
+      # The release scripts, and the release notes (changelog/<version>.md) as data for the
+      # GitHub release; nothing else from the repository.
+      - name: Check out the release scripts and notes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            /.github/release/
+            /changelog/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: A stable release holds every platform
         if: needs.plan.outputs.channel == 'stable'
         run: '[ "$PLATFORMS" = "linux-x64 darwin-arm64 windows-x64" ] || { echo "::error::Stable releases need every platform, not $PLATFORMS."; exit 1; }'

@@ -22,7 +22,7 @@ struct Runtime {
 
 impl Runtime {
     fn new(tag: &str) -> Self {
-        let dir = ba_protocol::transport::test_root().join(format!(
+        let dir = ba_test_support::test_root().join(format!(
             "ba-pooled-{tag}-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)

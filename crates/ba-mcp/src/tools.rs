@@ -763,7 +763,7 @@ fn describe_tool_definition() -> Value {
     json!({
         "name": DESCRIBE_TOOL,
         "title": "ba describe",
-        "description": "A command's signature and example; full:true for schemas and all examples. Pass topic for a guide section; {\"errors\": true} lists the error codes. Call it before guessing parameters.",
+        "description": "Check a signature and example before guessing. full:true adds schemas; topic selects a guide; errors:true lists codes.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -782,7 +782,7 @@ pub fn session_tool_definition() -> Value {
     json!({
         "name": SESSION_TOOL,
         "title": "ba session use",
-        "description": "Show the session (scene and daemon) this connection drives, or with name switch every later call to it (started on first use; one name, one scene). Work on while a job holds the current one; job_wait needs the job's session.",
+        "description": "Show the current session or switch to name (started on first use). Switch back for job_wait.",
         "inputSchema": {
             "type": "object",
             "properties": {"name": {"type": "string"}}

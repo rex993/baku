@@ -46,6 +46,7 @@ dependencies = [
  "ba-protocol",
  "ba-spec",
  "ba-supervisor",
+ "blake3",
  "blender-sys",
  "getrandom",
  "libc",
@@ -53,6 +54,7 @@ dependencies = [
  "psychoscript-std",
  "serde",
  "serde_json",
+ "windows-sys",
 ]
 
 [[package]]
